@@ -17,6 +17,22 @@ def clamp_s16(val: int) -> int:
     return val
 
 
+def compute_bank_crc16(bank: list[dict]) -> int:
+    crc = 0
+    for t in bank:
+        tree_xor = (
+            t["root_thresh"]
+            ^ t["left_thresh"]
+            ^ t["right_thresh"]
+            ^ t["leaves"][0]
+            ^ t["leaves"][1]
+            ^ t["leaves"][2]
+            ^ t["leaves"][3]
+        ) & 0xFFFF
+        crc ^= tree_xor
+    return crc
+
+
 def eval_tree(tree: dict, feats: list[int]) -> int:
     rf = tree["root_feat"]
     rt = tree["root_thresh"]
@@ -53,6 +69,7 @@ class NanowireGoldenModel:
         kill_switch: int,
         bank_swap: int,
         sim_fill: int = 0,
+        hw_rollback: int = 0,
     ) -> dict:
         # Stage 1: Hardware LOB
         mid_px = clamp_s16((bid_px + ask_px) >> 1)
@@ -70,9 +87,11 @@ class NanowireGoldenModel:
         f3_vol = clamp_s16(vol_next)
         feats = [f0_spread, f1_imbalance, f2_ofi, f3_vol]
 
-        # Stage 3: Ping-Pong SRAM GBDT Inference (atomic bank swap)
-        if bank_swap:
+        # Stage 3: Twin-Memory Ping-Pong SRAM GBDT (atomic swap + 1-cycle rollback)
+        rollback_ev = 1 if hw_rollback else 0
+        if rollback_ev or bank_swap:
             self.active_bank ^= 1
+        bank_epoch = self.active_bank
         trees = self.banks[self.active_bank]
         ml_score = clamp_s16(sum(eval_tree(t, feats) for t in trees))
 
@@ -146,6 +165,8 @@ class NanowireGoldenModel:
             "cancel_ask": cancel_ask,
             "risk_reject_mask": mask,
             "cur_pos_out": self.cur_pos,
+            "bank_epoch": bank_epoch,
+            "rollback_ev": rollback_ev,
         }
 
 
@@ -164,38 +185,31 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
         order_qty = 10
         kill_sw = 0
         bank_swap = 1 if i == 400 else 0
+        hw_rollback = 1 if i == 750 else 0
         sim_fill = 0
 
-        # Regime 1: Normal two-sided fills accumulating positive inventory (ticks 40..65)
         if 40 <= i <= 65 and (i % 2 == 0):
-            sim_fill = 1  # bid fills -> cur_pos climbs -> triggers inventory skew & max_pos guard
-        # Regime 2: Toxic sell sweep (ticks 150..180) -> cancels bid
+            sim_fill = 1
         elif 150 <= i <= 180:
             bid_qty = 5
             ask_qty = 35
             trade_sq = -25
-        # Regime 3: Toxic buy sweep (ticks 250..290) -> cancels ask
         elif 250 <= i <= 290:
             bid_qty = 45
             ask_qty = 5
             trade_sq = 25
-        # Regime 4: Unwind inventory via ask fills (ticks 310..335)
         elif 310 <= i <= 335 and (i % 2 == 0):
             sim_fill = 2
-        # Regime 5: Post-swap Bank 1 regime (ticks 410..450)
         elif 410 <= i <= 450:
             bid_qty = 35
             ask_qty = 10
             trade_sq = 20
-        # Regime 6: Notional breach (ticks 600..605)
         elif 600 <= i <= 605:
             order_qty = 600
-        # Regime 7: Price collar breach (ticks 650..655)
         elif 650 <= i <= 655:
             bid_px = mid - 60
             ask_px = mid + 60
             order_qty = 5
-        # Regime 8: Hardware kill-switch assertion (ticks 750..760)
         elif 750 <= i <= 760:
             kill_sw = 1
 
@@ -211,6 +225,7 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
                 "kill_switch": kill_sw,
                 "bank_swap": bank_swap,
                 "sim_fill": sim_fill,
+                "hw_rollback": hw_rollback,
             }
         )
     return vectors
@@ -260,6 +275,7 @@ def main() -> None:
                         tree["leaves"][3],
                     ]
                 )
+            w.writerow(["BANK_CRC", b_idx, compute_bank_crc16(bank)])
 
     model = NanowireGoldenModel(spec)
     vectors = generate_vectors(1024)
@@ -275,6 +291,7 @@ def main() -> None:
         "kill_switch",
         "bank_swap",
         "sim_fill",
+        "hw_rollback",
         "ml_score",
         "bid_quote_px",
         "ask_quote_px",
@@ -284,6 +301,8 @@ def main() -> None:
         "cancel_ask",
         "risk_reject_mask",
         "cur_pos_out",
+        "bank_epoch",
+        "rollback_ev",
     ]
     with vec_path.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
@@ -299,6 +318,7 @@ def main() -> None:
                 v["kill_switch"],
                 v["bank_swap"],
                 v["sim_fill"],
+                v["hw_rollback"],
             )
             w.writerow({**v, **out})
 

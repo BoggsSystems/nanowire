@@ -22,6 +22,8 @@ module risk_gate
     input  logic signed [15:0] s3_order_qty,
     input  logic               s3_kill_switch,
     input  logic [1:0]         s3_sim_fill,
+    input  logic               s3_bank_epoch,
+    input  logic               s3_rollback_event,
 
     // Stage 4 TX Egress (Two-Sided Market Making)
     output logic               tx_valid,
@@ -33,7 +35,9 @@ module risk_gate
     output logic               cancel_bid,
     output logic               cancel_ask,
     output logic [4:0]         risk_reject_mask,
-    output logic signed [15:0] cur_pos_out
+    output logic signed [15:0] cur_pos_out,
+    output logic               tx_bank_epoch,
+    output logic               tx_rollback_event
 );
 
     logic signed [15:0] cur_pos;
@@ -99,29 +103,33 @@ module risk_gate
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            cur_pos          <= 16'sd0;
-            rate_shift_reg   <= 16'b0;
-            tx_valid         <= 1'b0;
-            tx_ml_score      <= 16'sd0;
-            bid_quote_px     <= 16'sd0;
-            ask_quote_px     <= 16'sd0;
-            bid_quote_valid  <= 1'b0;
-            ask_quote_valid  <= 1'b0;
-            cancel_bid       <= 1'b0;
-            cancel_ask       <= 1'b0;
-            risk_reject_mask <= 5'b0;
-            cur_pos_out      <= 16'sd0;
+            cur_pos           <= 16'sd0;
+            rate_shift_reg    <= 16'b0;
+            tx_valid          <= 1'b0;
+            tx_ml_score       <= 16'sd0;
+            bid_quote_px      <= 16'sd0;
+            ask_quote_px      <= 16'sd0;
+            bid_quote_valid   <= 1'b0;
+            ask_quote_valid   <= 1'b0;
+            cancel_bid        <= 1'b0;
+            cancel_ask        <= 1'b0;
+            risk_reject_mask  <= 5'b0;
+            cur_pos_out       <= 16'sd0;
+            tx_bank_epoch     <= 1'b0;
+            tx_rollback_event <= 1'b0;
         end else begin
-            tx_valid         <= s3_valid;
-            tx_ml_score      <= s3_ml_score;
-            bid_quote_px     <= q_bid_w;
-            ask_quote_px     <= q_ask_w;
-            bid_quote_valid  <= bid_ok_w;
-            ask_quote_valid  <= ask_ok_w;
-            cancel_bid       <= cxl_bid_w;
-            cancel_ask       <= cxl_ask_w;
-            risk_reject_mask <= mask_w;
-            cur_pos_out      <= next_pos_w;
+            tx_valid          <= s3_valid;
+            tx_ml_score       <= s3_ml_score;
+            bid_quote_px      <= q_bid_w;
+            ask_quote_px      <= q_ask_w;
+            bid_quote_valid   <= bid_ok_w;
+            ask_quote_valid   <= ask_ok_w;
+            cancel_bid        <= cxl_bid_w;
+            cancel_ask        <= cxl_ask_w;
+            risk_reject_mask  <= mask_w;
+            cur_pos_out       <= next_pos_w;
+            tx_bank_epoch     <= s3_bank_epoch;
+            tx_rollback_event <= s3_rollback_event;
 
             if (s3_valid) begin
                 cur_pos        <= next_pos_w;

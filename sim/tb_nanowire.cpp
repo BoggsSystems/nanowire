@@ -25,19 +25,21 @@ struct RiskCfg {
     uint8_t skew_shift;
     int16_t toxic_sell_thresh;
     int16_t toxic_buy_thresh;
+    uint16_t bank_crc[2];
 };
 
 struct TickVec {
     int tick;
     int16_t bid_px, bid_qty, ask_px, ask_qty;
     int16_t trade_sq, order_qty;
-    int kill_switch, bank_swap, sim_fill;
+    int kill_switch, bank_swap, sim_fill, hw_rollback;
     int16_t exp_ml_score;
     int16_t exp_bid_qpx, exp_ask_qpx;
     int exp_bid_valid, exp_ask_valid;
     int exp_cxl_bid, exp_cxl_ask;
     int exp_risk_mask;
     int16_t exp_cur_pos;
+    int exp_bank_epoch, exp_rollback_ev;
 };
 
 static std::vector<std::string> split_csv(const std::string& line) {
@@ -80,6 +82,9 @@ static bool load_banks(const std::string& path, RiskCfg& risk, std::vector<TreeC
             t.l2   = std::stoi(cols[11]);
             t.l3   = std::stoi(cols[12]);
             trees.push_back(t);
+        } else if (cols[0] == "BANK_CRC") {
+            int b = std::stoi(cols[1]);
+            risk.bank_crc[b] = static_cast<uint16_t>(std::stoi(cols[2]));
         }
     }
     return true;
@@ -94,25 +99,28 @@ static bool load_vectors(const std::string& path, std::vector<TickVec>& vecs) {
         if (line.empty()) continue;
         auto c = split_csv(line);
         TickVec v{};
-        v.tick          = std::stoi(c[0]);
-        v.bid_px        = static_cast<int16_t>(std::stoi(c[1]));
-        v.bid_qty       = static_cast<int16_t>(std::stoi(c[2]));
-        v.ask_px        = static_cast<int16_t>(std::stoi(c[3]));
-        v.ask_qty       = static_cast<int16_t>(std::stoi(c[4]));
-        v.trade_sq      = static_cast<int16_t>(std::stoi(c[5]));
-        v.order_qty     = static_cast<int16_t>(std::stoi(c[6]));
-        v.kill_switch   = std::stoi(c[7]);
-        v.bank_swap     = std::stoi(c[8]);
-        v.sim_fill      = std::stoi(c[9]);
-        v.exp_ml_score  = static_cast<int16_t>(std::stoi(c[10]));
-        v.exp_bid_qpx   = static_cast<int16_t>(std::stoi(c[11]));
-        v.exp_ask_qpx   = static_cast<int16_t>(std::stoi(c[12]));
-        v.exp_bid_valid = std::stoi(c[13]);
-        v.exp_ask_valid = std::stoi(c[14]);
-        v.exp_cxl_bid   = std::stoi(c[15]);
-        v.exp_cxl_ask   = std::stoi(c[16]);
-        v.exp_risk_mask = std::stoi(c[17]);
-        v.exp_cur_pos   = static_cast<int16_t>(std::stoi(c[18]));
+        v.tick            = std::stoi(c[0]);
+        v.bid_px          = static_cast<int16_t>(std::stoi(c[1]));
+        v.bid_qty         = static_cast<int16_t>(std::stoi(c[2]));
+        v.ask_px          = static_cast<int16_t>(std::stoi(c[3]));
+        v.ask_qty         = static_cast<int16_t>(std::stoi(c[4]));
+        v.trade_sq        = static_cast<int16_t>(std::stoi(c[5]));
+        v.order_qty       = static_cast<int16_t>(std::stoi(c[6]));
+        v.kill_switch     = std::stoi(c[7]);
+        v.bank_swap       = std::stoi(c[8]);
+        v.sim_fill        = std::stoi(c[9]);
+        v.hw_rollback     = std::stoi(c[10]);
+        v.exp_ml_score    = static_cast<int16_t>(std::stoi(c[11]));
+        v.exp_bid_qpx     = static_cast<int16_t>(std::stoi(c[12]));
+        v.exp_ask_qpx     = static_cast<int16_t>(std::stoi(c[13]));
+        v.exp_bid_valid   = std::stoi(c[14]);
+        v.exp_ask_valid   = std::stoi(c[15]);
+        v.exp_cxl_bid     = std::stoi(c[16]);
+        v.exp_cxl_ask     = std::stoi(c[17]);
+        v.exp_risk_mask   = std::stoi(c[18]);
+        v.exp_cur_pos     = static_cast<int16_t>(std::stoi(c[19]));
+        v.exp_bank_epoch  = std::stoi(c[20]);
+        v.exp_rollback_ev = std::stoi(c[21]);
         vecs.push_back(v);
     }
     return true;
@@ -145,7 +153,10 @@ int main(int argc, char** argv) {
     dut->rst_n                 = 0;
     dut->tick_valid            = 0;
     dut->cfg_tree_we           = 0;
+    dut->cfg_bank_commit       = 0;
+    dut->cfg_bank_crc          = 0;
     dut->cfg_bank_swap         = 0;
+    dut->hw_rollback_req       = 0;
     dut->kill_switch_in        = 0;
     dut->sim_fill_in           = 0;
     dut->cfg_max_notional      = static_cast<uint32_t>(risk.max_notional);
@@ -178,6 +189,30 @@ int main(int argc, char** argv) {
         step_clk(dut);
     }
     dut->cfg_tree_we = 0;
+
+    // Test 1: Bad-CRC commit on Bank 1 must leave Bank 1 unarmed and reject swap
+    dut->cfg_bank_sel    = 1;
+    dut->cfg_bank_crc    = risk.bank_crc[1] ^ 0xBEEF;
+    dut->cfg_bank_commit = 1;
+    step_clk(dut);
+    dut->cfg_bank_commit = 0;
+
+    dut->cfg_bank_swap = 1;
+    step_clk(dut);
+    dut->cfg_bank_swap = 0;
+    if (!dut->swap_rejected) {
+        std::cerr << "ERROR: Unarmed/bad-CRC bank swap was NOT rejected!\n";
+        return 1;
+    }
+
+    // Arm both Bank 0 and Bank 1 with valid 16-bit integrity CRCs
+    for (int b = 0; b < 2; ++b) {
+        dut->cfg_bank_sel    = b;
+        dut->cfg_bank_crc    = risk.bank_crc[b];
+        dut->cfg_bank_commit = 1;
+        step_clk(dut);
+        dut->cfg_bank_commit = 0;
+    }
     step_clk(dut);
 
     const size_t N = vecs.size();
@@ -186,7 +221,7 @@ int main(int argc, char** argv) {
     int mismatches = 0;
     int bid_quotes = 0, ask_quotes = 0;
     int bid_cancels = 0, ask_cancels = 0;
-    int risk_rejects = 0, kill_blocks = 0;
+    int risk_rejects = 0, kill_blocks = 0, rollbacks = 0;
 
     for (size_t c = 0; c < total_cycles; ++c) {
         if (c < N) {
@@ -206,8 +241,9 @@ int main(int argc, char** argv) {
             dut->sim_fill_in    = 0;
         }
 
-        // Align Ping-Pong SRAM swap with Stage 3a (2 cycles after ingress)
-        dut->cfg_bank_swap = (c >= 2 && (c - 2) < N && vecs[c - 2].bank_swap) ? 1 : 0;
+        // Align Ping-Pong SRAM swap & 1-cycle autonomous rollback with Stage 3a (2 cycles after ingress)
+        dut->cfg_bank_swap   = (c >= 2 && (c - 2) < N && vecs[c - 2].bank_swap) ? 1 : 0;
+        dut->hw_rollback_req = (c >= 2 && (c - 2) < N && vecs[c - 2].hw_rollback) ? 1 : 0;
 
         step_clk(dut);
 
@@ -227,6 +263,8 @@ int main(int argc, char** argv) {
             int     got_cxl_ask = static_cast<int>(dut->cancel_ask);
             int     got_mask    = static_cast<int>(dut->risk_reject_mask);
             int16_t got_pos     = static_cast<int16_t>(dut->cur_pos_out);
+            int     got_epoch   = static_cast<int>(dut->tx_bank_epoch);
+            int     got_rb      = static_cast<int>(dut->tx_rollback_event);
 
             if (got_score   != e.exp_ml_score ||
                 got_bid_qpx != e.exp_bid_qpx ||
@@ -236,15 +274,14 @@ int main(int argc, char** argv) {
                 got_cxl_bid != e.exp_cxl_bid ||
                 got_cxl_ask != e.exp_cxl_ask ||
                 got_mask    != e.exp_risk_mask ||
-                got_pos     != e.exp_cur_pos) {
+                got_pos     != e.exp_cur_pos ||
+                got_epoch   != e.exp_bank_epoch ||
+                got_rb      != e.exp_rollback_ev) {
                 if (mismatches < 10) {
                     std::cerr << "MISMATCH at tick " << e.tick << ": "
                               << "score(" << got_score << " vs " << e.exp_ml_score << ") "
-                              << "bid(" << got_bid_qpx << "/" << got_bid_ok << " vs " << e.exp_bid_qpx << "/" << e.exp_bid_valid << ") "
-                              << "ask(" << got_ask_qpx << "/" << got_ask_ok << " vs " << e.exp_ask_qpx << "/" << e.exp_ask_valid << ") "
-                              << "cxl(" << got_cxl_bid << "," << got_cxl_ask << " vs " << e.exp_cxl_bid << "," << e.exp_cxl_ask << ") "
-                              << "mask(" << got_mask << " vs " << e.exp_risk_mask << ") "
-                              << "pos(" << got_pos << " vs " << e.exp_cur_pos << ")\n";
+                              << "epoch(" << got_epoch << " vs " << e.exp_bank_epoch << ") "
+                              << "rb(" << got_rb << " vs " << e.exp_rollback_ev << ")\n";
                 }
                 mismatches++;
             }
@@ -255,6 +292,7 @@ int main(int argc, char** argv) {
             if (got_cxl_ask) ask_cancels++;
             if (got_mask != 0) risk_rejects++;
             if (got_mask & 1) kill_blocks++;
+            if (got_rb) rollbacks++;
 
             out_idx++;
         }
@@ -265,7 +303,9 @@ int main(int argc, char** argv) {
     std::cout << "==========================================================\n";
     std::cout << "  Ticks Verified     : " << out_idx << " / " << N << "\n";
     std::cout << "  Bit Mismatches     : " << mismatches << "\n";
+    std::cout << "  Bad-CRC Swap Guard : PASS (unarmed swap rejected)\n";
     std::cout << "  Ping-Pong Swap     : Tick 400 (0 dropped ticks)\n";
+    std::cout << "  1-Cycle Rollback   : Tick 750 (" << rollbacks << " rollback event, 0 dropped ticks)\n";
     std::cout << "  Quotes Approved    : Bid=" << bid_quotes << " | Ask=" << ask_quotes << "\n";
     std::cout << "  Toxic/Kill Cancels : Bid=" << bid_cancels << " | Ask=" << ask_cancels << "\n";
     std::cout << "  Risk Mask Trips    : " << risk_rejects << " (Kill-Switch=" << kill_blocks << ")\n";

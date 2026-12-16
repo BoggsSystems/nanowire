@@ -41,6 +41,7 @@ struct TickVec {
     kill_switch: u8,
     bank_swap: u8,
     sim_fill: u8,
+    hw_rollback: u8,
     exp_ml_score: i16,
     exp_bid_qpx: i16,
     exp_ask_qpx: i16,
@@ -50,6 +51,8 @@ struct TickVec {
     exp_cxl_ask: u8,
     exp_risk_mask: u8,
     exp_cur_pos: i16,
+    exp_bank_epoch: u8,
+    exp_rollback_ev: u8,
 }
 
 #[repr(C)]
@@ -64,6 +67,8 @@ struct StepOut {
     cancel_ask: u8,
     risk_reject_mask: u8,
     cur_pos_out: i16,
+    bank_epoch: u8,
+    rollback_ev: u8,
 }
 
 #[repr(C)]
@@ -118,12 +123,10 @@ impl NanowireEngine {
 
     #[inline(always)]
     fn step(&mut self, v: &TickVec) -> StepOut {
-        // Stage 1: LOB
         let mid_px = clamp_s16(((v.bid_px as i32) + (v.ask_px as i32)) >> 1);
         let mid_delta = ((mid_px as i32) - (self.prev_mid_px as i32)).abs();
         self.prev_mid_px = mid_px;
 
-        // Stage 2: Streaming Features
         let f0 = clamp_s16((v.ask_px as i32) - (v.bid_px as i32));
         let f1 = clamp_s16((v.bid_qty as i32) - (v.ask_qty as i32));
         let ofi_next = self.ofi_acc - (self.ofi_acc >> 2) + (v.trade_sq as i32);
@@ -132,10 +135,11 @@ impl NanowireEngine {
         self.vol_acc = vol_next;
         let feats = [f0, f1, clamp_s16(ofi_next), clamp_s16(vol_next)];
 
-        // Stage 3: Ping-Pong SRAM GBDT
-        if v.bank_swap != 0 {
+        let rollback_ev = (v.hw_rollback != 0) as u8;
+        if rollback_ev != 0 || v.bank_swap != 0 {
             self.active_bank ^= 1;
         }
+        let bank_epoch = self.active_bank as u8;
         let trees = &self.banks[self.active_bank];
         let sum = eval_tree(&trees[0], &feats)
             + eval_tree(&trees[1], &feats)
@@ -143,7 +147,6 @@ impl NanowireEngine {
             + eval_tree(&trees[3], &feats);
         let ml_score = clamp_s16(sum);
 
-        // Stage 4: Two-Sided Inventory-Skewing Quote & Downstream Risk Firewall
         let inv_skew = (self.cur_pos as i32) >> self.risk.skew_shift;
         let q_bid_raw = clamp_s16((v.bid_px as i32) - inv_skew);
         let q_ask = clamp_s16((v.ask_px as i32) - inv_skew);
@@ -201,6 +204,8 @@ impl NanowireEngine {
             cancel_ask: cxl_ask,
             risk_reject_mask: mask,
             cur_pos_out: self.cur_pos,
+            bank_epoch,
+            rollback_ev,
         }
     }
 }
@@ -270,15 +275,18 @@ fn load_vectors(path: &str) -> Vec<TickVec> {
             kill_switch: c[7].parse().unwrap(),
             bank_swap: c[8].parse().unwrap(),
             sim_fill: c[9].parse().unwrap(),
-            exp_ml_score: c[10].parse().unwrap(),
-            exp_bid_qpx: c[11].parse().unwrap(),
-            exp_ask_qpx: c[12].parse().unwrap(),
-            exp_bid_valid: c[13].parse().unwrap(),
-            exp_ask_valid: c[14].parse().unwrap(),
-            exp_cxl_bid: c[15].parse().unwrap(),
-            exp_cxl_ask: c[16].parse().unwrap(),
-            exp_risk_mask: c[17].parse().unwrap(),
-            exp_cur_pos: c[18].parse().unwrap(),
+            hw_rollback: c[10].parse().unwrap(),
+            exp_ml_score: c[11].parse().unwrap(),
+            exp_bid_qpx: c[12].parse().unwrap(),
+            exp_ask_qpx: c[13].parse().unwrap(),
+            exp_bid_valid: c[14].parse().unwrap(),
+            exp_ask_valid: c[15].parse().unwrap(),
+            exp_cxl_bid: c[16].parse().unwrap(),
+            exp_cxl_ask: c[17].parse().unwrap(),
+            exp_risk_mask: c[18].parse().unwrap(),
+            exp_cur_pos: c[19].parse().unwrap(),
+            exp_bank_epoch: c[20].parse().unwrap(),
+            exp_rollback_ev: c[21].parse().unwrap(),
         });
     }
     vecs
@@ -309,6 +317,8 @@ fn main() {
                 || o.cancel_ask != v.exp_cxl_ask
                 || o.risk_reject_mask != v.exp_risk_mask
                 || o.cur_pos_out != v.exp_cur_pos
+                || o.bank_epoch != v.exp_bank_epoch
+                || o.rollback_ev != v.exp_rollback_ev
             {
                 if mismatches < 10 {
                     eprintln!("RUST MISMATCH at tick {}", v.tick);
@@ -345,7 +355,6 @@ fn main() {
         let avg_ns = total_ns / (TOTAL_TICKS as f64);
         let mticks = (TOTAL_TICKS as f64) / elapsed.as_secs_f64() / 1e6;
 
-        // Sample 100,000 individual step() timings for P50/P99/P99.9
         const SAMPLES: usize = 100_000;
         let mut lats = Vec::with_capacity(SAMPLES);
         for i in 0..SAMPLES {

@@ -15,7 +15,7 @@ module nanowire_top
     input  logic               kill_switch_in,
     input  logic [1:0]         sim_fill_in,
 
-    // Out-of-Band Control / Ping-Pong SRAM Config
+    // Out-of-Band Control / Ping-Pong SRAM Config & Integrity
     input  logic               cfg_tree_we,
     input  logic               cfg_bank_sel,
     input  logic [1:0]         cfg_tree_idx,
@@ -29,7 +29,10 @@ module nanowire_top
     input  logic signed [15:0] cfg_leaf1,
     input  logic signed [15:0] cfg_leaf2,
     input  logic signed [15:0] cfg_leaf3,
+    input  logic               cfg_bank_commit,
+    input  logic [15:0]        cfg_bank_crc,
     input  logic               cfg_bank_swap,
+    input  logic               hw_rollback_req,
 
     input  logic signed [31:0] cfg_max_notional,
     input  logic signed [15:0] cfg_max_pos,
@@ -39,7 +42,7 @@ module nanowire_top
     input  logic signed [15:0] cfg_toxic_sell_thresh,
     input  logic signed [15:0] cfg_toxic_buy_thresh,
 
-    // TX Egress (Two-Sided Market Making)
+    // TX Egress (Two-Sided Market Making + Epoch/Rollback Telemetry)
     output logic               tx_valid,
     output logic signed [15:0] tx_ml_score,
     output logic signed [15:0] bid_quote_px,
@@ -49,7 +52,10 @@ module nanowire_top
     output logic               cancel_bid,
     output logic               cancel_ask,
     output logic [4:0]         risk_reject_mask,
-    output logic signed [15:0] cur_pos_out
+    output logic signed [15:0] cur_pos_out,
+    output logic               tx_bank_epoch,
+    output logic               tx_rollback_event,
+    output logic               swap_rejected
 );
 
     // Stage 1 -> Stage 2
@@ -72,6 +78,8 @@ module nanowire_top
     logic signed [15:0] s3_bid_px, s3_ask_px, s3_mid_px, s3_order_qty;
     logic               s3_kill_switch;
     logic [1:0]         s3_sim_fill;
+    logic               s3_bank_epoch;
+    logic               s3_rollback_event;
 
     gbdt_tree_t cfg_tree_packed;
     always_comb begin
@@ -140,32 +148,38 @@ module nanowire_top
     );
 
     gbdt_inference u_gbdt (
-        .clk             (clk),
-        .rst_n           (rst_n),
-        .cfg_tree_we     (cfg_tree_we),
-        .cfg_bank_sel    (cfg_bank_sel),
-        .cfg_tree_idx    (cfg_tree_idx),
-        .cfg_tree_data   (cfg_tree_packed),
-        .cfg_bank_swap   (cfg_bank_swap),
-        .s2_valid        (s2_valid),
-        .s2_f0_spread    (s2_f0_spread),
-        .s2_f1_imbalance (s2_f1_imbalance),
-        .s2_f2_ofi       (s2_f2_ofi),
-        .s2_f3_vol       (s2_f3_vol),
-        .s2_bid_px       (s2_bid_px),
-        .s2_ask_px       (s2_ask_px),
-        .s2_mid_px       (s2_mid_px),
-        .s2_order_qty    (s2_order_qty),
-        .s2_kill_switch  (s2_kill_switch),
-        .s2_sim_fill     (s2_sim_fill),
-        .s3_valid        (s3_valid),
-        .s3_ml_score     (s3_ml_score),
-        .s3_bid_px       (s3_bid_px),
-        .s3_ask_px       (s3_ask_px),
-        .s3_mid_px       (s3_mid_px),
-        .s3_order_qty    (s3_order_qty),
-        .s3_kill_switch  (s3_kill_switch),
-        .s3_sim_fill     (s3_sim_fill)
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .cfg_tree_we       (cfg_tree_we),
+        .cfg_bank_sel      (cfg_bank_sel),
+        .cfg_tree_idx      (cfg_tree_idx),
+        .cfg_tree_data     (cfg_tree_packed),
+        .cfg_bank_commit   (cfg_bank_commit),
+        .cfg_bank_crc      (cfg_bank_crc),
+        .cfg_bank_swap     (cfg_bank_swap),
+        .hw_rollback_req   (hw_rollback_req),
+        .s2_valid          (s2_valid),
+        .s2_f0_spread      (s2_f0_spread),
+        .s2_f1_imbalance   (s2_f1_imbalance),
+        .s2_f2_ofi         (s2_f2_ofi),
+        .s2_f3_vol         (s2_f3_vol),
+        .s2_bid_px         (s2_bid_px),
+        .s2_ask_px         (s2_ask_px),
+        .s2_mid_px         (s2_mid_px),
+        .s2_order_qty      (s2_order_qty),
+        .s2_kill_switch    (s2_kill_switch),
+        .s2_sim_fill       (s2_sim_fill),
+        .s3_valid          (s3_valid),
+        .s3_ml_score       (s3_ml_score),
+        .s3_bid_px         (s3_bid_px),
+        .s3_ask_px         (s3_ask_px),
+        .s3_mid_px         (s3_mid_px),
+        .s3_order_qty      (s3_order_qty),
+        .s3_kill_switch    (s3_kill_switch),
+        .s3_sim_fill       (s3_sim_fill),
+        .s3_bank_epoch     (s3_bank_epoch),
+        .s3_rollback_event (s3_rollback_event),
+        .swap_rejected     (swap_rejected)
     );
 
     risk_gate u_risk (
@@ -186,6 +200,8 @@ module nanowire_top
         .s3_order_qty          (s3_order_qty),
         .s3_kill_switch        (s3_kill_switch),
         .s3_sim_fill           (s3_sim_fill),
+        .s3_bank_epoch         (s3_bank_epoch),
+        .s3_rollback_event     (s3_rollback_event),
         .tx_valid              (tx_valid),
         .tx_ml_score           (tx_ml_score),
         .bid_quote_px          (bid_quote_px),
@@ -195,7 +211,9 @@ module nanowire_top
         .cancel_bid            (cancel_bid),
         .cancel_ask            (cancel_ask),
         .risk_reject_mask      (risk_reject_mask),
-        .cur_pos_out           (cur_pos_out)
+        .cur_pos_out           (cur_pos_out),
+        .tx_bank_epoch         (tx_bank_epoch),
+        .tx_rollback_event     (tx_rollback_event)
     );
 
 endmodule

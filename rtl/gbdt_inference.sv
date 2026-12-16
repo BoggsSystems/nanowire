@@ -4,12 +4,15 @@ module gbdt_inference
     input  logic               clk,
     input  logic               rst_n,
 
-    // Out-of-Band Config / Ping-Pong SRAM Write Port
+    // Out-of-Band Config / Ping-Pong SRAM Write & Integrity Port
     input  logic               cfg_tree_we,
     input  logic               cfg_bank_sel,
     input  logic [1:0]         cfg_tree_idx,
     input  gbdt_tree_t         cfg_tree_data,
+    input  logic               cfg_bank_commit,
+    input  logic [15:0]        cfg_bank_crc,
     input  logic               cfg_bank_swap,
+    input  logic               hw_rollback_req,
 
     // From Stage 2 (Features)
     input  logic               s2_valid,
@@ -32,13 +35,23 @@ module gbdt_inference
     output logic signed [15:0] s3_mid_px,
     output logic signed [15:0] s3_order_qty,
     output logic               s3_kill_switch,
-    output logic [1:0]         s3_sim_fill
+    output logic [1:0]         s3_sim_fill,
+    output logic               s3_bank_epoch,
+    output logic               s3_rollback_event,
+    output logic               swap_rejected
 );
 
     // Dual-bank Ping-Pong SRAM: 2 banks x 4 depth-2 trees
-    gbdt_tree_t bank_mem [2][4];
-    logic       active_bank;
-    logic       eff_bank;
+    gbdt_tree_t  bank_mem [2][4];
+    logic        bank_armed [2];
+    logic [15:0] bank_crc [2];
+    logic        active_bank;
+    logic        eff_bank;
+
+    logic        write_allowed;
+    logic [15:0] tree_xor_w;
+    logic        rollback_fire;
+    logic        swap_fire;
 
     function automatic logic signed [15:0] eval_tree_hw(
         input gbdt_tree_t t,
@@ -68,9 +81,20 @@ module gbdt_inference
         endcase
     endfunction
 
-    assign eff_bank = cfg_bank_swap ? ~active_bank : active_bank;
+    always_comb begin
+        // Active-Bank Write-Protection Interlock: live traffic (s2_valid) blocks writes to active_bank
+        write_allowed = cfg_tree_we && ((cfg_bank_sel != active_bank) || !s2_valid);
+        tree_xor_w = cfg_tree_data.root_thresh ^ cfg_tree_data.left_thresh ^
+                     cfg_tree_data.right_thresh ^ cfg_tree_data.leaf0 ^
+                     cfg_tree_data.leaf1 ^ cfg_tree_data.leaf2 ^ cfg_tree_data.leaf3;
 
-    // Cycle 3a registers (parallel tree evaluation)
+        // 1-Cycle Autonomous Hardware Rollback & Integrity-Gated Frame-Boundary Swap
+        rollback_fire = hw_rollback_req && bank_armed[~active_bank];
+        swap_fire     = !rollback_fire && cfg_bank_swap && bank_armed[~active_bank];
+        eff_bank      = (rollback_fire || swap_fire) ? ~active_bank : active_bank;
+    end
+
+    // Cycle 3a registers (parallel tree evaluation + epoch tagging)
     logic               s3a_valid;
     logic signed [15:0] s3a_leaf [4];
     logic signed [15:0] s3a_bid_px;
@@ -79,10 +103,17 @@ module gbdt_inference
     logic signed [15:0] s3a_order_qty;
     logic               s3a_kill_switch;
     logic [1:0]         s3a_sim_fill;
+    logic               s3a_bank_epoch;
+    logic               s3a_rollback_ev;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             active_bank     <= 1'b0;
+            bank_armed[0]   <= 1'b0;
+            bank_armed[1]   <= 1'b0;
+            bank_crc[0]     <= 16'h0000;
+            bank_crc[1]     <= 16'h0000;
+            swap_rejected   <= 1'b0;
             s3a_valid       <= 1'b0;
             s3a_bid_px      <= 16'sd0;
             s3a_ask_px      <= 16'sd0;
@@ -90,16 +121,28 @@ module gbdt_inference
             s3a_order_qty   <= 16'sd0;
             s3a_kill_switch <= 1'b0;
             s3a_sim_fill    <= 2'd0;
+            s3a_bank_epoch  <= 1'b0;
+            s3a_rollback_ev <= 1'b0;
             for (int i = 0; i < 4; i++) begin
                 s3a_leaf[i] <= 16'sd0;
             end
         end else begin
-            if (cfg_tree_we) begin
+            if (write_allowed) begin
                 bank_mem[cfg_bank_sel][cfg_tree_idx] <= cfg_tree_data;
+                bank_armed[cfg_bank_sel] <= 1'b0;
+                if (cfg_tree_idx == 2'd0) begin
+                    bank_crc[cfg_bank_sel] <= tree_xor_w;
+                end else begin
+                    bank_crc[cfg_bank_sel] <= bank_crc[cfg_bank_sel] ^ tree_xor_w;
+                end
+            end else if (cfg_bank_commit && ((cfg_bank_sel != active_bank) || !s2_valid)) begin
+                bank_armed[cfg_bank_sel] <= (bank_crc[cfg_bank_sel] == cfg_bank_crc);
             end
-            if (cfg_bank_swap) begin
+
+            if (rollback_fire || swap_fire) begin
                 active_bank <= ~active_bank;
             end
+            swap_rejected <= cfg_bank_swap && !bank_armed[~active_bank];
 
             s3a_valid       <= s2_valid;
             s3a_bid_px      <= s2_bid_px;
@@ -108,6 +151,8 @@ module gbdt_inference
             s3a_order_qty   <= s2_order_qty;
             s3a_kill_switch <= s2_kill_switch;
             s3a_sim_fill    <= s2_sim_fill;
+            s3a_bank_epoch  <= eff_bank;
+            s3a_rollback_ev <= rollback_fire;
 
             for (int i = 0; i < 4; i++) begin
                 s3a_leaf[i] <= eval_tree_hw(
@@ -118,6 +163,12 @@ module gbdt_inference
                     s2_f3_vol
                 );
             end
+
+            // Inline SVA Safety Invariants for Twin-Memory Switch
+            assert (!((swap_fire || rollback_fire) && !bank_armed[~active_bank]))
+                else $fatal(1, "SVA VIOLATION: Switched to unarmed ML bank!");
+            assert (!(write_allowed && s2_valid && (cfg_bank_sel == active_bank)))
+                else $fatal(1, "SVA VIOLATION: Active ML bank overwritten during live traffic!");
         end
     end
 
@@ -132,23 +183,27 @@ module gbdt_inference
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            s3_valid       <= 1'b0;
-            s3_ml_score    <= 16'sd0;
-            s3_bid_px      <= 16'sd0;
-            s3_ask_px      <= 16'sd0;
-            s3_mid_px      <= 16'sd0;
-            s3_order_qty   <= 16'sd0;
-            s3_kill_switch <= 1'b0;
-            s3_sim_fill    <= 2'd0;
+            s3_valid          <= 1'b0;
+            s3_ml_score       <= 16'sd0;
+            s3_bid_px         <= 16'sd0;
+            s3_ask_px         <= 16'sd0;
+            s3_mid_px         <= 16'sd0;
+            s3_order_qty      <= 16'sd0;
+            s3_kill_switch    <= 1'b0;
+            s3_sim_fill       <= 2'd0;
+            s3_bank_epoch     <= 1'b0;
+            s3_rollback_event <= 1'b0;
         end else begin
-            s3_valid       <= s3a_valid;
-            s3_ml_score    <= score_clamped_w;
-            s3_bid_px      <= s3a_bid_px;
-            s3_ask_px      <= s3a_ask_px;
-            s3_mid_px      <= s3a_mid_px;
-            s3_order_qty   <= s3a_order_qty;
-            s3_kill_switch <= s3a_kill_switch;
-            s3_sim_fill    <= s3a_sim_fill;
+            s3_valid          <= s3a_valid;
+            s3_ml_score       <= score_clamped_w;
+            s3_bid_px         <= s3a_bid_px;
+            s3_ask_px         <= s3a_ask_px;
+            s3_mid_px         <= s3a_mid_px;
+            s3_order_qty      <= s3a_order_qty;
+            s3_kill_switch    <= s3a_kill_switch;
+            s3_sim_fill       <= s3a_sim_fill;
+            s3_bank_epoch     <= s3a_bank_epoch;
+            s3_rollback_event <= s3a_rollback_ev;
         end
     end
 
