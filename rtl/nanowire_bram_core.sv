@@ -88,6 +88,7 @@ module nanowire_bram_core
     output logic signed [15:0] evt_ml_score,
     output logic signed [15:0] evt_cur_pos,
     output logic               evt_bank_epoch,
+    output logic               tx_quote_ok,
     output logic               swap_rejected,
 
     // Options Asymmetric Mass-Cancel Egress
@@ -128,7 +129,9 @@ module nanowire_bram_core
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            for (int i = 0; i < MAX_SYMS; i++) bram_prev_mid[i] <= 16'sd0;
+            /* verilator lint_off BLKSEQ */
+            for (int i = 0; i < MAX_SYMS; i++) bram_prev_mid[i] = 16'sd0;
+            /* verilator lint_on BLKSEQ */
             s1_valid      <= 1'b0;
             s1_sym        <= 10'd0;
             s1_bid_px     <= 16'sd0; s1_bid_qty    <= 16'sd0;
@@ -185,11 +188,13 @@ module nanowire_bram_core
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+            /* verilator lint_off BLKSEQ */
             for (int i = 0; i < MAX_SYMS; i++) begin
-                bram_ofi_acc[i] <= 32'sd0;
-                bram_vol_acc[i] <= 32'sd0;
-                bram_liq_acc[i] <= 32'sd0;
+                bram_ofi_acc[i] = 32'sd0;
+                bram_vol_acc[i] = 32'sd0;
+                bram_liq_acc[i] = 32'sd0;
             end
+            /* verilator lint_on BLKSEQ */
             s2_valid     <= 1'b0;
             s2_sym       <= 10'd0;
             s2_f0 <= 16'sd0; s2_f1 <= 16'sd0; s2_f2 <= 16'sd0;
@@ -368,9 +373,6 @@ module nanowire_bram_core
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            /* verilator lint_off UNUSEDLOOP */
-            for (int i = 0; i < MAX_SYMS; i++) bram_rate_sr[i] <= 16'd0;
-            /* verilator lint_on UNUSEDLOOP */
             s4_valid          <= 1'b0;
             s4_sym            <= 10'd0;
             s4_cxl_bid        <= 1'b0;
@@ -380,6 +382,7 @@ module nanowire_bram_core
             s4_ml_score       <= 16'sd0;
             s4_bank_epoch     <= 1'b0;
             s4_rollback_event <= 1'b0;
+            tx_quote_ok       <= 1'b0;
             tx_mass_cxl_valid <= 1'b0;
             tx_mass_cxl_group <= 6'd0;
             tx_mass_cxl_mask  <= 2'd0;
@@ -394,6 +397,7 @@ module nanowire_bram_core
             s4_ml_score       <= s3_ml_score;
             s4_bank_epoch     <= s3_bank_epoch;
             s4_rollback_event <= s3_rollback_event;
+            tx_quote_ok       <= s4_bid_ok_w || s4_ask_ok_w;
             if (cfg_mass_cxl_req && (global_op_mode != 2'd0) && !global_kill_switch) begin
                 tx_mass_cxl_valid     <= 1'b1;
                 tx_mass_cxl_group     <= cfg_mass_cxl_group;
@@ -454,19 +458,21 @@ module nanowire_bram_core
 
     always_ff @(posedge clk) begin
         if (!rst_n || session_reset) begin
+            /* verilator lint_off BLKSEQ */
             for (int i = 0; i < MAX_SYMS; i++) begin
-                bram_bid_state[i]    <= ORD_EMPTY;
-                bram_ask_state[i]    <= ORD_EMPTY;
-                bram_bid_oid[i]      <= 32'd0;
-                bram_ask_oid[i]      <= 32'd0;
-                bram_bid_lvs[i]      <= 16'sd0;
-                bram_ask_lvs[i]      <= 16'sd0;
-                bram_bid_cxl[i]      <= 64'd0;
-                bram_ask_cxl[i]      <= 64'd0;
-                bram_last_cxl_bid[i] <= 32'd0;
-                bram_last_cxl_ask[i] <= 32'd0;
-                if (!rst_n) bram_cur_pos[i] <= 16'sd0;
+                bram_bid_state[i]    = ORD_EMPTY;
+                bram_ask_state[i]    = ORD_EMPTY;
+                bram_bid_oid[i]      = 32'd0;
+                bram_ask_oid[i]      = 32'd0;
+                bram_bid_lvs[i]      = 16'sd0;
+                bram_ask_lvs[i]      = 16'sd0;
+                bram_bid_cxl[i]      = 64'd0;
+                bram_ask_cxl[i]      = 64'd0;
+                bram_last_cxl_bid[i] = 32'd0;
+                bram_last_cxl_ask[i] = 32'd0;
+                if (!rst_n) bram_cur_pos[i] = 16'sd0;
             end
+            /* verilator lint_on BLKSEQ */
             tx_hw_cxl_valid <= 1'b0;
             tx_hw_cxl_sym   <= 10'd0;
             tx_hw_cxl_side  <= 1'b0;

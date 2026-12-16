@@ -331,6 +331,7 @@ module nanowire_appliance_top
     logic [9:0]         core_evt_sym;
     logic signed [15:0] core_evt_ml_score, core_evt_cur_pos;
     logic               core_evt_bank_epoch;
+    logic               core_quote_ok_unused;
     logic               core_mass_cxl_valid;
     logic [5:0]         core_mass_cxl_group;
     logic [1:0]         core_mass_cxl_mask;
@@ -408,6 +409,7 @@ module nanowire_appliance_top
         .evt_ml_score          (core_evt_ml_score),
         .evt_cur_pos           (core_evt_cur_pos),
         .evt_bank_epoch        (core_evt_bank_epoch),
+        .tx_quote_ok           (core_quote_ok_unused),
         .swap_rejected         (core_swap_rejected_w),
         .tx_mass_cxl_valid     (core_mass_cxl_valid),
         .tx_mass_cxl_group     (core_mass_cxl_group),
@@ -495,7 +497,7 @@ module nanowire_appliance_top
     );
 
     logic _unused_top_ok;
-    assign _unused_top_ok = &{1'b0, wp_ptp_ts_ns[0], cfg_bank_crc[0], lut_hit_unused, lut_sym_unused};
+    assign _unused_top_ok = &{1'b0, wp_ptp_ts_ns[0], cfg_bank_crc[0], lut_hit_unused, lut_sym_unused, core_quote_ok_unused};
 
     // -------------------------------------------------------------------------
     // Inline Formal / SVA Hardware Safety Proofs

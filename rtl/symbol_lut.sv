@@ -59,19 +59,21 @@ module symbol_lut (
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+            /* verilator lint_off BLKSEQ */
             for (int i = 0; i < MAX_SYMS; i++) begin
-                lut_valid[i]      <= (i < 8) ? 1'b1 : 1'b0;
-                lut_sec_id[i]     <= 32'(i);
-                lut_slot[i]       <= 10'(i);
-                sym_enabled[i]    <= (i < 8) ? 1'b1 : 1'b0;
-                sym_kill[i]       <= 1'b0;
-                sym_mode[i]       <= 2'd2;
-                sym_skew_shift[i] <= 4'd0; // 0 = defer to global cfg_skew_shift
-                sym_max_pos[i]    <= 16'd0; // 0 = defer to global cfg_max_pos
-                sym_group_id[i]   <= 6'd0;
-                sym_opt_role[i]   <= 2'd0;
-                sym_opt_delta[i]  <= 8'd0;
+                lut_valid[i]      = (i < 8) ? 1'b1 : 1'b0;
+                lut_sec_id[i]     = 32'(i);
+                lut_slot[i]       = 10'(i);
+                sym_enabled[i]    = (i < 8) ? 1'b1 : 1'b0;
+                sym_kill[i]       = 1'b0;
+                sym_mode[i]       = 2'd2;
+                sym_skew_shift[i] = 4'd0; // 0 = defer to global cfg_skew_shift
+                sym_max_pos[i]    = 16'd0; // 0 = defer to global cfg_max_pos
+                sym_group_id[i]   = 6'd0;
+                sym_opt_role[i]   = 2'd0;
+                sym_opt_delta[i]  = 8'd0;
             end
+            /* verilator lint_on BLKSEQ */
             lookup_hit    <= 1'b0;
             lookup_sym_id <= 10'd0;
         end else begin
