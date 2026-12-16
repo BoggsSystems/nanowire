@@ -70,6 +70,7 @@ class NanowireGoldenModel:
         bank_swap: int,
         sim_fill: int = 0,
         hw_rollback: int = 0,
+        lead_mid_px: int = 0,
     ) -> dict:
         # Stage 1: Hardware LOB
         mid_px = clamp_s16((bid_px + ask_px) >> 1)
@@ -85,7 +86,8 @@ class NanowireGoldenModel:
         self.vol_acc = vol_next
         f2_ofi = clamp_s16(ofi_next)
         f3_vol = clamp_s16(vol_next)
-        feats = [f0_spread, f1_imbalance, f2_ofi, f3_vol]
+        f4_lead_delta = 0 if lead_mid_px == 0 else clamp_s16(lead_mid_px - mid_px)
+        feats = [f0_spread, f1_imbalance, f2_ofi, f3_vol, f4_lead_delta]
 
         # Stage 3: Twin-Memory Ping-Pong SRAM GBDT (atomic swap + 1-cycle rollback)
         rollback_ev = 1 if hw_rollback else 0
@@ -187,6 +189,7 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
         bank_swap = 1 if i == 400 else 0
         hw_rollback = 1 if i == 750 else 0
         sim_fill = 0
+        lead_mid_px = mid
 
         if 40 <= i <= 65 and (i % 2 == 0):
             sim_fill = 1
@@ -194,16 +197,19 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
             bid_qty = 5
             ask_qty = 35
             trade_sq = -25
+            lead_mid_px = mid - 6
         elif 250 <= i <= 290:
             bid_qty = 45
             ask_qty = 5
             trade_sq = 25
+            lead_mid_px = mid + 6
         elif 310 <= i <= 335 and (i % 2 == 0):
             sim_fill = 2
         elif 410 <= i <= 450:
             bid_qty = 35
             ask_qty = 10
             trade_sq = 20
+            lead_mid_px = mid + 5
         elif 600 <= i <= 605:
             order_qty = 600
         elif 650 <= i <= 655:
@@ -226,6 +232,7 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
                 "bank_swap": bank_swap,
                 "sim_fill": sim_fill,
                 "hw_rollback": hw_rollback,
+                "lead_mid_px": lead_mid_px,
             }
         )
     return vectors
@@ -292,6 +299,7 @@ def main() -> None:
         "bank_swap",
         "sim_fill",
         "hw_rollback",
+        "lead_mid_px",
         "ml_score",
         "bid_quote_px",
         "ask_quote_px",
@@ -319,6 +327,7 @@ def main() -> None:
                 v["bank_swap"],
                 v["sim_fill"],
                 v["hw_rollback"],
+                v["lead_mid_px"],
             )
             w.writerow({**v, **out})
 

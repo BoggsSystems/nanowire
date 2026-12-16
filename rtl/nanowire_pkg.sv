@@ -18,11 +18,11 @@ package nanowire_pkg;
     endfunction
 
     typedef struct packed {
-        logic [1:0]        root_feat;
+        logic [2:0]        root_feat;
         logic signed [15:0] root_thresh;
-        logic [1:0]        left_feat;
+        logic [2:0]        left_feat;
         logic signed [15:0] left_thresh;
-        logic [1:0]        right_feat;
+        logic [2:0]        right_feat;
         logic signed [15:0] right_thresh;
         logic signed [15:0] leaf0;
         logic signed [15:0] leaf1;

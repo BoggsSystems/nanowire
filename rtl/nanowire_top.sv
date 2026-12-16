@@ -14,16 +14,17 @@ module nanowire_top
     input  logic signed [15:0] order_qty_in,
     input  logic               kill_switch_in,
     input  logic [1:0]         sim_fill_in,
+    input  logic signed [15:0] lead_mid_in,
 
     // Out-of-Band Control / Ping-Pong SRAM Config & Integrity
     input  logic               cfg_tree_we,
     input  logic               cfg_bank_sel,
     input  logic [1:0]         cfg_tree_idx,
-    input  logic [1:0]         cfg_root_feat,
+    input  logic [2:0]         cfg_root_feat,
     input  logic signed [15:0] cfg_root_thresh,
-    input  logic [1:0]         cfg_left_feat,
+    input  logic [2:0]         cfg_left_feat,
     input  logic signed [15:0] cfg_left_thresh,
-    input  logic [1:0]         cfg_right_feat,
+    input  logic [2:0]         cfg_right_feat,
     input  logic signed [15:0] cfg_right_thresh,
     input  logic signed [15:0] cfg_leaf0,
     input  logic signed [15:0] cfg_leaf1,
@@ -61,13 +62,13 @@ module nanowire_top
     // Stage 1 -> Stage 2
     logic               s1_valid;
     logic signed [15:0] s1_bid_px, s1_bid_qty, s1_ask_px, s1_ask_qty;
-    logic signed [15:0] s1_mid_px, s1_mid_delta, s1_trade_sq, s1_order_qty;
+    logic signed [15:0] s1_mid_px, s1_mid_delta, s1_trade_sq, s1_order_qty, s1_lead_mid;
     logic               s1_kill_switch;
     logic [1:0]         s1_sim_fill;
 
     // Stage 2 -> Stage 3
     logic               s2_valid;
-    logic signed [15:0] s2_f0_spread, s2_f1_imbalance, s2_f2_ofi, s2_f3_vol;
+    logic signed [15:0] s2_f0_spread, s2_f1_imbalance, s2_f2_ofi, s2_f3_vol, s2_f4_lead_delta;
     logic signed [15:0] s2_bid_px, s2_ask_px, s2_mid_px, s2_order_qty;
     logic               s2_kill_switch;
     logic [1:0]         s2_sim_fill;
@@ -107,6 +108,7 @@ module nanowire_top
         .order_qty_in     (order_qty_in),
         .kill_switch_in   (kill_switch_in),
         .sim_fill_in      (sim_fill_in),
+        .lead_mid_in      (lead_mid_in),
         .s1_valid         (s1_valid),
         .s1_bid_px        (s1_bid_px),
         .s1_bid_qty       (s1_bid_qty),
@@ -117,29 +119,32 @@ module nanowire_top
         .s1_trade_sq      (s1_trade_sq),
         .s1_order_qty     (s1_order_qty),
         .s1_kill_switch   (s1_kill_switch),
-        .s1_sim_fill      (s1_sim_fill)
+        .s1_sim_fill      (s1_sim_fill),
+        .s1_lead_mid      (s1_lead_mid)
     );
 
     feature_engine u_feat (
-        .clk             (clk),
-        .rst_n           (rst_n),
-        .s1_valid        (s1_valid),
-        .s1_bid_px       (s1_bid_px),
-        .s1_bid_qty      (s1_bid_qty),
-        .s1_ask_px       (s1_ask_px),
-        .s1_ask_qty      (s1_ask_qty),
-        .s1_mid_px       (s1_mid_px),
-        .s1_mid_delta    (s1_mid_delta),
-        .s1_trade_sq     (s1_trade_sq),
-        .s1_order_qty    (s1_order_qty),
-        .s1_kill_switch  (s1_kill_switch),
-        .s1_sim_fill     (s1_sim_fill),
-        .s2_valid        (s2_valid),
-        .s2_f0_spread    (s2_f0_spread),
-        .s2_f1_imbalance (s2_f1_imbalance),
-        .s2_f2_ofi       (s2_f2_ofi),
-        .s2_f3_vol       (s2_f3_vol),
-        .s2_bid_px       (s2_bid_px),
+        .clk              (clk),
+        .rst_n            (rst_n),
+        .s1_valid         (s1_valid),
+        .s1_bid_px        (s1_bid_px),
+        .s1_bid_qty       (s1_bid_qty),
+        .s1_ask_px        (s1_ask_px),
+        .s1_ask_qty       (s1_ask_qty),
+        .s1_mid_px        (s1_mid_px),
+        .s1_mid_delta     (s1_mid_delta),
+        .s1_trade_sq      (s1_trade_sq),
+        .s1_order_qty     (s1_order_qty),
+        .s1_kill_switch   (s1_kill_switch),
+        .s1_sim_fill      (s1_sim_fill),
+        .s1_lead_mid      (s1_lead_mid),
+        .s2_valid         (s2_valid),
+        .s2_f0_spread     (s2_f0_spread),
+        .s2_f1_imbalance  (s2_f1_imbalance),
+        .s2_f2_ofi        (s2_f2_ofi),
+        .s2_f3_vol        (s2_f3_vol),
+        .s2_f4_lead_delta (s2_f4_lead_delta),
+        .s2_bid_px        (s2_bid_px),
         .s2_ask_px       (s2_ask_px),
         .s2_mid_px       (s2_mid_px),
         .s2_order_qty    (s2_order_qty),
@@ -163,6 +168,7 @@ module nanowire_top
         .s2_f1_imbalance   (s2_f1_imbalance),
         .s2_f2_ofi         (s2_f2_ofi),
         .s2_f3_vol         (s2_f3_vol),
+        .s2_f4_lead_delta  (s2_f4_lead_delta),
         .s2_bid_px         (s2_bid_px),
         .s2_ask_px         (s2_ask_px),
         .s2_mid_px         (s2_mid_px),

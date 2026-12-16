@@ -70,59 +70,59 @@
     ],
     [
       {
-        "root_feat": 1,
-        "root_thresh": -1752,
+        "root_feat": 4,
+        "root_thresh": -74,
         "left_feat": 0,
-        "left_thresh": 0,
-        "right_feat": 0,
-        "right_thresh": 18,
-        "leaves": [
-          -22,
-          -22,
-          1,
-          24
-        ]
-      },
-      {
-        "root_feat": 2,
-        "root_thresh": 2,
-        "left_feat": 2,
-        "left_thresh": -5,
+        "left_thresh": 94,
         "right_feat": 1,
-        "right_thresh": 662,
+        "right_thresh": 803,
         "leaves": [
-          -18,
-          -1,
-          5,
-          15
+          -8,
+          2,
+          4,
+          12
         ]
       },
       {
         "root_feat": 2,
-        "root_thresh": 2,
-        "left_feat": 2,
-        "left_thresh": -5,
+        "root_thresh": 3,
+        "left_feat": 4,
+        "left_thresh": -74,
         "right_feat": 0,
-        "right_thresh": 7,
+        "right_thresh": 0,
         "leaves": [
-          -11,
-          -1,
-          2,
-          10
+          -4,
+          0,
+          8,
+          8
         ]
       },
       {
         "root_feat": 1,
-        "root_thresh": -532,
-        "left_feat": 3,
-        "left_thresh": 4,
-        "right_feat": 0,
-        "right_thresh": 18,
+        "root_thresh": 803,
+        "left_feat": 1,
+        "left_thresh": -309,
+        "right_feat": 4,
+        "right_thresh": 23,
         "leaves": [
+          5,
+          -1,
+          -1,
+          11
+        ]
+      },
+      {
+        "root_feat": 0,
+        "root_thresh": 56,
+        "left_feat": 4,
+        "left_thresh": -66,
+        "right_feat": 4,
+        "right_thresh": -71,
+        "leaves": [
+          -5,
           0,
-          -14,
-          1,
-          8
+          -1,
+          5
         ]
       }
     ]

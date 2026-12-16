@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nanowire Quant Training Bridge: Train LightGBM & Export Quantized Bank 1 to spec/nanowire.json."""
+"""Nanowire Quant Training Bridge: Train 5-Feature LightGBM & Export Bank 1 to spec/nanowire.json."""
 
 from __future__ import annotations
 
@@ -13,12 +13,15 @@ import lightgbm as lgb
 import numpy as np
 
 
+FEAT_NAMES = ["f0_spread", "f1_imbalance", "f2_ofi", "f3_vol", "f4_lead_delta"]
+
+
 def clamp_s16(val: int) -> int:
     return max(-32768, min(32767, int(val)))
 
 
 def load_csv_stream(csv_path: Path):
-    bid_px, bid_qty, ask_px, ask_qty, trade_sq = [], [], [], [], []
+    bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid = [], [], [], [], [], []
     with csv_path.open() as f:
         r = csv.DictReader(f)
         for row in r:
@@ -27,13 +30,15 @@ def load_csv_stream(csv_path: Path):
             ask_px.append(int(row["ask_px"]))
             ask_qty.append(int(row["ask_qty"]))
             trade_sq.append(int(row["trade_signed_qty"]))
+            lead_mid.append(int(row.get("lead_mid_px", 0)))
     bp = np.array(bid_px, dtype=np.int32)
     bq = np.array(bid_qty, dtype=np.int32)
     ap = np.array(ask_px, dtype=np.int32)
     aq = np.array(ask_qty, dtype=np.int32)
     tsq = np.array(trade_sq, dtype=np.int32)
+    lm = np.array(lead_mid, dtype=np.int32)
     mid = (bp + ap) >> 1
-    return bp, bq, ap, aq, tsq, mid
+    return bp, bq, ap, aq, tsq, lm, mid
 
 
 def generate_microstructure_stream(n_ticks: int = 20000, seed: int = 42):
@@ -44,6 +49,7 @@ def generate_microstructure_stream(n_ticks: int = 20000, seed: int = 42):
     bid_qty = np.zeros(n_ticks, dtype=np.int32)
     ask_qty = np.zeros(n_ticks, dtype=np.int32)
     trade_sq = np.zeros(n_ticks, dtype=np.int32)
+    lead_mid = np.zeros(n_ticks, dtype=np.int32)
 
     cur_mid = 10000
     regime = 0  # 0=calm, +1=toxic_buy, -1=toxic_sell
@@ -69,18 +75,21 @@ def generate_microstructure_stream(n_ticks: int = 20000, seed: int = 42):
             aq = int(rng.integers(3, 14))
             tsq = int(rng.integers(12, 32))
             spread = int(rng.choice([2, 4]))
+            lm = cur_mid + int(rng.integers(3, 8))
         elif regime == -1:
             cur_mid += int(rng.choice([0, -1, -1, -2]))
             bq = int(rng.integers(3, 14))
             aq = int(rng.integers(28, 55))
             tsq = int(rng.integers(-32, -12))
             spread = int(rng.choice([2, 4]))
+            lm = cur_mid - int(rng.integers(3, 8))
         else:
             cur_mid += int(rng.choice([-1, 0, 0, 0, 0, 1]))
             bq = int(rng.integers(12, 36))
             aq = int(rng.integers(12, 36))
             tsq = int(rng.integers(-8, 9))
             spread = int(rng.choice([2, 2, 4]))
+            lm = cur_mid + int(rng.choice([-1, 0, 0, 1]))
 
         mid[i] = cur_mid
         bid_px[i] = cur_mid - (spread >> 1)
@@ -88,13 +97,14 @@ def generate_microstructure_stream(n_ticks: int = 20000, seed: int = 42):
         bid_qty[i] = bq
         ask_qty[i] = aq
         trade_sq[i] = tsq
+        lead_mid[i] = lm
 
-    return bid_px, bid_qty, ask_px, ask_qty, trade_sq, mid
+    return bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid, mid
 
 
-def extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq):
+def extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid):
     n = len(bid_px)
-    X = np.zeros((n, 4), dtype=np.int32)
+    X = np.zeros((n, 5), dtype=np.int32)
     prev_mid = 0
     ofi_acc = 0
     vol_acc = 0
@@ -110,10 +120,14 @@ def extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq):
         ofi_acc = ofi_next
         vol_acc = vol_next
 
+        lm = int(lead_mid[i])
+        f4 = 0 if lm == 0 else clamp_s16(lm - mid_px)
+
         X[i, 0] = f0
         X[i, 1] = f1
         X[i, 2] = clamp_s16(ofi_next)
         X[i, 3] = clamp_s16(vol_next)
+        X[i, 4] = f4
     return X
 
 
@@ -171,22 +185,22 @@ def lgb_node_to_hw_tree(tree_structure: dict, scale: float) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", default=None, help="Optional live/recorded L2 CSV")
+    parser.add_argument("--input", default=None, help="Optional live/recorded dual-venue L2 CSV")
     parser.add_argument("--ticks", type=int, default=20000)
     parser.add_argument("--horizon", type=int, default=5)
     args = parser.parse_args()
 
     if args.input:
-        bid_px, bid_qty, ask_px, ask_qty, trade_sq, mid = load_csv_stream(Path(args.input))
-        src_label = f"Live CSV ({args.input})"
+        bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid, mid = load_csv_stream(Path(args.input))
+        src_label = f"Live Dual-Venue CSV ({args.input})"
         split = int(len(bid_px) * 0.6)
     else:
-        bid_px, bid_qty, ask_px, ask_qty, trade_sq, mid = generate_microstructure_stream(args.ticks, seed=42)
-        src_label = "Synthetic Microstructure"
+        bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid, mid = generate_microstructure_stream(args.ticks, seed=42)
+        src_label = "Synthetic Dual-Venue Microstructure"
         split = int(len(bid_px) * 0.7)
 
     n_total = len(bid_px)
-    X = extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq)
+    X = extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid)
 
     y = np.zeros(n_total, dtype=np.float32)
     y[:-args.horizon] = mid[args.horizon:] - mid[:-args.horizon]
@@ -214,7 +228,6 @@ def main() -> None:
     else:
         corr = 0.0
 
-    # Auto-calibrate hardware quantization scale so 95th percentile maps near +/-18
     p95 = float(np.percentile(np.abs(train_preds), 95))
     if args.input and p95 > 1e-4:
         scale = min(64.0, max(4.0, 18.0 / p95))
@@ -223,6 +236,8 @@ def main() -> None:
 
     dump = model.booster_.dump_model()
     hw_trees = [lgb_node_to_hw_tree(t["tree_structure"], scale) for t in dump["tree_info"]]
+
+    importances = dict(zip(FEAT_NAMES, model.feature_importances_.tolist()))
 
     spec_path = Path(__file__).resolve().parent.parent / "spec" / "nanowire.json"
     with spec_path.open() as f:
@@ -234,11 +249,12 @@ def main() -> None:
         f.write("\n")
 
     print("==========================================================")
-    print("  NANOWIRE QUANT BRIDGE (LightGBM -> spec/nanowire.json)")
+    print("  NANOWIRE QUANT BRIDGE (5-Feat LightGBM -> Bank 1)")
     print("==========================================================")
     print(f"  Data Source        : {src_label}")
     print(f"  Training Ticks     : {split} | Test Ticks: {len(X_test)}")
     print(f"  Out-of-Sample Corr : {corr:.4f} (forward {args.horizon}-tick move)")
+    print(f"  Feature Splits     : {importances}")
     print(f"  Exported Bank 1    : 4 depth-2 quantized trees (scale={scale:.2f})")
     print("==========================================================")
 

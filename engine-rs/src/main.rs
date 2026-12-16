@@ -42,6 +42,7 @@ struct TickVec {
     bank_swap: u8,
     sim_fill: u8,
     hw_rollback: u8,
+    lead_mid_px: i16,
     exp_ml_score: i16,
     exp_bid_qpx: i16,
     exp_ask_qpx: i16,
@@ -89,7 +90,7 @@ fn clamp_s16(v: i32) -> i16 {
 }
 
 #[inline(always)]
-fn eval_tree(t: &GbdtTree, f: &[i16; 4]) -> i32 {
+fn eval_tree(t: &GbdtTree, f: &[i16; 5]) -> i32 {
     let idx = if f[t.root_feat] <= t.root_thresh {
         if f[t.left_feat] <= t.left_thresh { 0 } else { 1 }
     } else {
@@ -133,7 +134,12 @@ impl NanowireEngine {
         let vol_next = self.vol_acc - (self.vol_acc >> 2) + mid_delta;
         self.ofi_acc = ofi_next;
         self.vol_acc = vol_next;
-        let feats = [f0, f1, clamp_s16(ofi_next), clamp_s16(vol_next)];
+        let f4 = if v.lead_mid_px == 0 {
+            0
+        } else {
+            clamp_s16((v.lead_mid_px as i32) - (mid_px as i32))
+        };
+        let feats = [f0, f1, clamp_s16(ofi_next), clamp_s16(vol_next), f4];
 
         let rollback_ev = (v.hw_rollback != 0) as u8;
         if rollback_ev != 0 || v.bank_swap != 0 {
@@ -276,17 +282,18 @@ fn load_vectors(path: &str) -> Vec<TickVec> {
             bank_swap: c[8].parse().unwrap(),
             sim_fill: c[9].parse().unwrap(),
             hw_rollback: c[10].parse().unwrap(),
-            exp_ml_score: c[11].parse().unwrap(),
-            exp_bid_qpx: c[12].parse().unwrap(),
-            exp_ask_qpx: c[13].parse().unwrap(),
-            exp_bid_valid: c[14].parse().unwrap(),
-            exp_ask_valid: c[15].parse().unwrap(),
-            exp_cxl_bid: c[16].parse().unwrap(),
-            exp_cxl_ask: c[17].parse().unwrap(),
-            exp_risk_mask: c[18].parse().unwrap(),
-            exp_cur_pos: c[19].parse().unwrap(),
-            exp_bank_epoch: c[20].parse().unwrap(),
-            exp_rollback_ev: c[21].parse().unwrap(),
+            lead_mid_px: c[11].parse().unwrap(),
+            exp_ml_score: c[12].parse().unwrap(),
+            exp_bid_qpx: c[13].parse().unwrap(),
+            exp_ask_qpx: c[14].parse().unwrap(),
+            exp_bid_valid: c[15].parse().unwrap(),
+            exp_ask_valid: c[16].parse().unwrap(),
+            exp_cxl_bid: c[17].parse().unwrap(),
+            exp_cxl_ask: c[18].parse().unwrap(),
+            exp_risk_mask: c[19].parse().unwrap(),
+            exp_cur_pos: c[20].parse().unwrap(),
+            exp_bank_epoch: c[21].parse().unwrap(),
+            exp_rollback_ev: c[22].parse().unwrap(),
         });
     }
     vecs
