@@ -8,13 +8,17 @@ RTL_SRCS = \
 	rtl/risk_gate.sv \
 	rtl/nanowire_top.sv
 
-.PHONY: quant sim rust all clean
+.PHONY: quant sim tracker rust all clean
 
 quant:
 	python3 quant/train_gbdt.py
 	python3 quant/shadow_mm.py
 
-sim:
+tracker:
+	verilator $(VERILATOR_FLAGS) --Mdir obj_dir_tracker rtl/nanowire_pkg.sv rtl/order_tracker.sv sim/tb_order_tracker.cpp --top-module order_tracker
+	./obj_dir_tracker/Vorder_tracker
+
+sim: tracker
 	python3 golden/model.py
 	verilator $(VERILATOR_FLAGS) $(RTL_SRCS) sim/tb_nanowire.cpp --top-module nanowire_top
 	./obj_dir/Vnanowire_top
@@ -27,4 +31,4 @@ rust:
 all: quant sim rust
 
 clean:
-	rm -rf obj_dir engine-rs/target sim/vectors.csv sim/banks.csv *.vcd
+	rm -rf obj_dir obj_dir_tracker engine-rs/target sim/vectors.csv sim/banks.csv *.vcd
