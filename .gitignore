@@ -1,0 +1,7 @@
+obj_dir/
+*.vcd
+sim/vectors.csv
+sim/banks.csv
+__pycache__/
+*.pyc
+.DS_Store
