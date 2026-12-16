@@ -9,6 +9,8 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -18,7 +20,18 @@ from quant.train_gbdt import generate_microstructure_stream, load_csv_stream  # 
 
 def run_eval(spec: dict, stream, is_live: bool, start_idx: int, end_idx: int):
     bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid, liq_sq, mid = stream
-    nw = NanowireGoldenModel(spec)
+    eval_spec = copy.deepcopy(spec)
+    qty = int(eval_spec["risk"]["quote_qty"])
+    price_offset = 0
+    if is_live and end_idx > start_idx:
+        ref_mid = int(mid[start_idx])
+        if ref_mid > 20000:
+            price_offset = ref_mid - 10000
+        eval_spec["risk"]["max_notional"] = max(int(eval_spec["risk"]["max_notional"]), 32767 * qty * 2)
+        spread_p99 = int(np.percentile(ask_px[start_idx:end_idx] - bid_px[start_idx:end_idx], 99))
+        eval_spec["risk"]["max_collar"] = max(int(eval_spec["risk"]["max_collar"]), spread_p99 * 3, 200)
+
+    nw = NanowireGoldenModel(eval_spec)
     nw.active_bank = 1
 
     naive_pos = 0
@@ -32,8 +45,8 @@ def run_eval(spec: dict, stream, is_live: bool, start_idx: int, end_idx: int):
     nw_toxic_avoided = 0
     nw_max_inv = 0
     nw_markout_bps: list[float] = []
+    abs_scores: list[int] = []
 
-    qty = int(spec["risk"]["quote_qty"])
     naive_notional_sum = 0.0
     nw_notional_sum = 0.0
 
@@ -59,12 +72,16 @@ def run_eval(spec: dict, stream, is_live: bool, start_idx: int, end_idx: int):
         toxic_buy_event = (m_next - m_now) >= 2
 
         sim_fill = 1 if hit_bid else (2 if hit_ask else 0)
-        out = nw.step(bpx, bqty, apx, aqty, tsq, qty, 0, 0, sim_fill, 0, lm, lq)
+        bpx_hw = max(-32768, min(32767, bpx - price_offset))
+        apx_hw = max(-32768, min(32767, apx - price_offset))
+        lm_hw = max(-32768, min(32767, lm - price_offset)) if lm != 0 else 0
+        out = nw.step(bpx_hw, bqty, apx_hw, aqty, tsq, qty, 0, 0, sim_fill, 0, lm_hw, lq)
 
         if i < start_idx:
             if i == start_idx - 1:
                 nw.cur_pos = 0
             continue
+        abs_scores.append(abs(int(out["ml_score"])))
 
         if hit_bid and abs(naive_pos + qty) <= spec["risk"]["max_pos"]:
             naive_pos += qty
@@ -82,7 +99,7 @@ def run_eval(spec: dict, stream, is_live: bool, start_idx: int, end_idx: int):
 
         if sim_fill == 1:
             if out["bid_quote_valid"]:
-                qpx = out["bid_quote_px"]
+                qpx = out["bid_quote_px"] + price_offset
                 nw_cash -= qpx * qty
                 nw_fills += 1
                 nw_notional_sum += qpx * qty
@@ -91,7 +108,7 @@ def run_eval(spec: dict, stream, is_live: bool, start_idx: int, end_idx: int):
                 nw_toxic_avoided += 1
         elif sim_fill == 2:
             if out["ask_quote_valid"]:
-                qpx = out["ask_quote_px"]
+                qpx = out["ask_quote_px"] + price_offset
                 nw_cash += qpx * qty
                 nw_fills += 1
                 nw_notional_sum += qpx * qty
@@ -118,6 +135,7 @@ def run_eval(spec: dict, stream, is_live: bool, start_idx: int, end_idx: int):
         "nw_pnl": nw_pnl,
         "nw_notional": nw_notional_sum,
         "toxic_avoided": nw_toxic_avoided,
+        "abs_scores": abs_scores,
     }
 
 
@@ -160,8 +178,10 @@ def simulate_mm(input_csv: str | None = None, n_ticks: int = 10000, sweep: bool 
     if sweep:
         print("----------------------------------------------------------")
         print("  THRESHOLD & SKEW OPTIMIZER SWEEP (target: high fill retention + positive markout):")
+        pct_ths = [int(np.percentile(res["abs_scores"], p)) for p in (50, 65, 75, 85, 90, 95)] if res["abs_scores"] else []
+        candidates = sorted({th for th in (pct_ths + [1, 2, 4, 8, 12, 16]) if th >= 1})
         best = None
-        for th in (8, 12, 16, 20, 24, 30):
+        for th in candidates:
             for sk in (2, 3, 4):
                 s_try = copy.deepcopy(spec)
                 s_try["risk"]["toxic_sell_thresh"] = -th
@@ -169,13 +189,20 @@ def simulate_mm(input_csv: str | None = None, n_ticks: int = 10000, sweep: bool 
                 s_try["risk"]["skew_shift"] = sk
                 r = run_eval(s_try, stream, is_live, start_idx, end_idx)
                 ret = (r["nw_fills"] / max(1, r["naive_fills"])) * 100.0
-                print(f"    thresh=+/-{th:2d} skew={sk} -> Fills={r['nw_fills']:4d} ({ret:5.1f}%) | Markout={r['nw_mo']:+6.2f} bps | Gross={r['nw_pnl']:10.1f}")
-                score = r["nw_pnl"] + (1000.0 if ret >= 50.0 else 0.0)
-                if best is None or score > best[0]:
+                print(
+                    f"    thresh=+/-{th:2d} skew={sk} -> Fills={r['nw_fills']:4d} ({ret:5.1f}%) "
+                    f"| Avoided={r['toxic_avoided']:4d} | Markout={r['nw_mo']:+6.2f} bps | Gross={r['nw_pnl']:10.1f}"
+                )
+                mo_gain = r["nw_mo"] - r["naive_mo"]
+                score = (10000.0 if ret >= 50.0 else 0.0) + mo_gain * 100.0 + (r["toxic_avoided"] * 0.5)
+                if r["nw_fills"] > 0 and (best is None or score > best[0]):
                     best = (score, th, sk, r, ret)
         if best:
             _, th, sk, r, ret = best
-            print(f"  BEST CONFIG : thresh=+/-{th}, skew={sk} -> {ret:.1f}% fills kept | Markout={r['nw_mo']:+.2f} bps | Gross={r['nw_pnl']:.1f}")
+            print(
+                f"  BEST CONFIG : thresh=+/-{th}, skew={sk} -> {ret:.1f}% fills kept "
+                f"| Avoided={r['toxic_avoided']} | Markout={r['nw_mo']:+.2f} bps (Naive={r['naive_mo']:+.2f} bps)"
+            )
     print("==========================================================")
 
 
