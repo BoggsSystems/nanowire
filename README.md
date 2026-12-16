@@ -1,8 +1,10 @@
 # Nanowire
 
-**AI-Native Wire-Speed HFT & Quant Execution Appliance ("Software-in-Silicon")**
+**AI-Native Wire-Speed HFT & Market-Making Execution Appliance ("Software-in-Silicon")**
 
-Nanowire collapses the entire high-frequency trading software stack—market feed parsing, hardware limit order book, streaming microstructure features, quantized on-chip SRAM ML inference, and a formally verified risk firewall—directly into a single-clock-domain spatial silicon pipeline.
+Nanowire collapses the entire electronic market-making stack—limit order book, streaming microstructure features, inventory-skewed quoting, quantized on-chip SRAM GBDT toxic-flow shielding, and a formally verified downstream risk firewall—into a single canonical specification that compiles to **both**:
+- **Target A (GCP Bare Metal / Mac):** Zero-dependency, L1-cache-resident Rust engine (`engine-rs/`).
+- **Target B (FPGA / ASIC):** Single-clock-domain SystemVerilog RTL (`rtl/`) verified cycle-by-cycle in Verilator with inline SVA safety invariants.
 
 ---
 
@@ -10,9 +12,9 @@ Nanowire collapses the entire high-frequency trading software stack—market fee
 
 ```text
   [Plane 3: GCP / Air-Gapped AI-Native Intent-to-Silicon Factory]
-     Canonical Spec (JSON / SBE / SystemRDL / Risk Invariants)
-       ├─► Target A: Bare-Metal Rust/AVX-512 (GCP C4/U4C: ~2–15 μs)
-       └─► Target B: SystemVerilog RTL + Verilator Parity + Formal SVA
+     Canonical Spec (spec/nanowire.json) + LightGBM Quant Bridge (quant/)
+       ├─► Target A: Lock-Free Rust L1-Cache Engine (engine-rs/)
+       └─► Target B: SystemVerilog RTL + Verilator Parity + Formal SVA (rtl/)
                  │ (Signed Weights & Bitstreams)
                  ▼
   [Plane 2: 1U Appliance Control Plane (Hardened Linux + TPM 2.0)]
@@ -25,31 +27,16 @@ Nanowire collapses the entire high-frequency trading software stack—market fee
 
 ---
 
-## Quickstart: Phase-0 Software-in-Silicon Verification
-
-Requires `python3` (stdlib only), `verilator`, and `g++`/`clang++`.
+## Quickstart: Run Full Stack Locally
 
 ```bash
-make sim
+make all
 ```
 
-`make sim` runs:
-1. `python3 golden/model.py` — Generates `sim/vectors.csv` (1,024 deterministic market ticks including toxic flow, atomic Ping-Pong SRAM bank swaps, all 5 risk breaches, and hardware kill-switch assertions) and `sim/banks.csv`.
-2. `verilator --cc --exe --build --assert -Wall` — Compiles the single-clock-domain SystemVerilog RTL (`rtl/*.sv`) with inline SVA assertions and the C++ differential testbench (`sim/tb_nanowire.cpp`).
-3. `./obj_dir/Vnanowire_top` — Streams all 1,024 ticks at 1 tick/cycle (100% wire rate) and asserts **0 bit mismatches** against the Python fixed-point golden model.
-
----
-
-## Phase-0 Verified Core Pipeline Latency
-
-| Pipeline Stage | Module | Cycles | @ 322.27 MHz (25G) | @ 644.53 MHz (100G) |
-| :--- | :--- | :---: | :---: | :---: |
-| **Stage 1: Hardware LOB** | `lob_top.sv` | 1 | 3.10 ns | 1.55 ns |
-| **Stage 2: Streaming Features** | `feature_engine.sv` | 1 | 3.10 ns | 1.55 ns |
-| **Stage 3: Ping-Pong GBDT Core** | `gbdt_inference.sv` | 2 | 6.21 ns | 3.10 ns |
-| **Stage 4: Formal Risk Firewall** | `risk_gate.sv` | 1 | 3.10 ns | 1.55 ns |
-| **Core Compute Total** | `nanowire_top.sv` | **5** | **15.52 ns** | **7.76 ns** |
-| **+ Cut-Through L1/L2 MAC & TOE** | *(v1 FPGA / v2 ASIC)* | — | ~110–280 ns | ~35–75 ns |
+`make all` runs:
+1. **`make quant`** — Trains a 4-tree depth-2 **LightGBM** toxic-flow model (`quant/train_gbdt.py`), exports quantized Bank 1 into `spec/nanowire.json`, and runs the 10,000-tick **Shadow-Mode Market-Making P&L Simulator** (`quant/shadow_mm.py`).
+2. **`make sim`** — Generates 1,024 deterministic golden vectors (`golden/model.py`), compiles `rtl/*.sv` with Verilator (`--assert -Wall`), and verifies **0 bit mismatches** across two-sided quoting, inventory skewing, atomic Ping-Pong SRAM bank swaps, all 5 risk checks, and hardware kill-switch assertions.
+3. **`make rust`** — Compiles `engine-rs/` offline (`--release`, LTO), verifies **0 bit mismatches** against the Golden/RTL outputs, and runs a **10,000,000-tick** L1-cache latency & throughput benchmark.
 
 ---
 
@@ -57,29 +44,27 @@ make sim
 
 ```text
 nanowire/
-├── docs/
-│   └── ARCHITECTURE.md        # Formal Product & Hardware/Software Architecture Blueprint
-├── spec/
-│   └── nanowire.json          # Canonical risk thresholds & dual-bank GBDT weights
-├── golden/
-│   └── model.py               # Bit-exact fixed-point golden model & vector generator
-├── rtl/
-│   ├── nanowire_pkg.sv        # Shared types, action enums, risk bitmasks, clamp_s16
-│   ├── lob_top.sv             # Stage 1: Hardware Limit Order Book & mid-price
-│   ├── feature_engine.sv      # Stage 2: Divider-free spread, imbalance, EWMA OFI & vol
-│   ├── gbdt_inference.sv      # Stage 3: Dual-bank Ping-Pong SRAM 4-tree parallel GBDT
-│   ├── risk_gate.sv           # Stage 4: Downstream 5-check risk firewall + SVA proofs
-│   └── nanowire_top.sv        # Single-clock-domain top-level pipeline
-├── sim/
-│   └── tb_nanowire.cpp        # Verilator C++ differential parity & latency benchmark
+├── docs/ARCHITECTURE.md       # Formal Product & Hardware/Software Blueprint
+├── spec/nanowire.json         # Canonical risk, skew & dual-bank GBDT weights
+├── golden/model.py            # Bit-exact fixed-point golden model & vector gen
+├── quant/
+│   ├── train_gbdt.py          # LightGBM -> quantized Bank 1 exporter
+│   ├── shadow_mm.py           # Naive MM vs. Nanowire MM Shadow-Mode P&L sim
+│   └── record_l2.py           # Live Kraken Pro WebSocket v2 L2 + trade recorder
+├── engine-rs/                 # Target A: Zero-dependency L1-cache Rust engine
+├── rtl/                       # Target B: Single-clock-domain SystemVerilog RTL
+├── sim/tb_nanowire.cpp        # Verilator C++ differential parity testbench
+├── deploy/gcp/                # Dockerfile + C4/Bare-Metal GCP benchmark runner
 └── Makefile
 ```
 
 ---
 
-## Phased Roadmap
+## Deploying & Benchmarking on GCP
 
-* **Phase 0 (Current):** Canonical Spec → Bit-Exact Golden Model → SystemVerilog RTL → Verilator Differential & SVA Verification.
-* **Phase 1 (GCP Bare Metal):** Compile the identical fixed-point golden model to lock-free Rust/C++ + DPDK + L1-cache AVX-512 on GCP C4 / CME U4C (~2–15 μs) to prove live alpha.
-* **Phase 2 (1U FPGA Appliance):** Deploy Target B onto AMD Alveo UL3524 inside a 1U colocation box (<250 ns wire-to-wire, Shadow Mode, ms Ping-Pong SRAM swaps).
-* **Phase 3 (Custom ASIC):** Freeze the proven MAC + TOE + Risk Gate + SRAM Nano-ML fabric into custom silicon (<50 ns wire-to-wire).
+```bash
+chmod +x deploy/gcp/run_gcp_bench.sh
+GCP_PROJECT_ID=<your-gcp-project> ./deploy/gcp/run_gcp_bench.sh
+```
+
+Or build and run via `deploy/gcp/Dockerfile` on any GCP C4 / U4C bare-metal node.

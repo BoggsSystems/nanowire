@@ -13,6 +13,7 @@ module lob_top
     input  logic signed [15:0] trade_signed_qty,
     input  logic signed [15:0] order_qty_in,
     input  logic               kill_switch_in,
+    input  logic [1:0]         sim_fill_in,
 
     // Stage 1 Registered Output
     output logic               s1_valid,
@@ -24,7 +25,8 @@ module lob_top
     output logic signed [15:0] s1_mid_delta,
     output logic signed [15:0] s1_trade_sq,
     output logic signed [15:0] s1_order_qty,
-    output logic               s1_kill_switch
+    output logic               s1_kill_switch,
+    output logic [1:0]         s1_sim_fill
 );
 
     logic signed [15:0] prev_mid_px;
@@ -51,6 +53,7 @@ module lob_top
             s1_trade_sq    <= 16'sd0;
             s1_order_qty   <= 16'sd0;
             s1_kill_switch <= 1'b0;
+            s1_sim_fill    <= 2'd0;
         end else begin
             s1_valid       <= tick_valid;
             s1_bid_px      <= bid_px;
@@ -62,6 +65,7 @@ module lob_top
             s1_trade_sq    <= trade_signed_qty;
             s1_order_qty   <= order_qty_in;
             s1_kill_switch <= kill_switch_in;
+            s1_sim_fill    <= sim_fill_in;
             if (tick_valid) begin
                 prev_mid_px <= mid_next_w;
             end

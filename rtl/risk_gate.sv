@@ -4,56 +4,70 @@ module risk_gate
     input  logic               clk,
     input  logic               rst_n,
 
-    // Risk Policy CSRs
+    // Risk & Market-Making Policy CSRs
     input  logic signed [31:0] cfg_max_notional,
     input  logic signed [15:0] cfg_max_pos,
     input  logic signed [15:0] cfg_max_collar,
     input  logic [4:0]         cfg_max_rate,
+    input  logic [3:0]         cfg_skew_shift,
+    input  logic signed [15:0] cfg_toxic_sell_thresh,
+    input  logic signed [15:0] cfg_toxic_buy_thresh,
 
     // From Stage 3 (GBDT Inference)
     input  logic               s3_valid,
     input  logic signed [15:0] s3_ml_score,
-    input  action_e            s3_action,
-    input  logic               s3_side,
-    input  logic signed [15:0] s3_price,
-    input  logic signed [15:0] s3_qty,
+    input  logic signed [15:0] s3_bid_px,
+    input  logic signed [15:0] s3_ask_px,
     input  logic signed [15:0] s3_mid_px,
+    input  logic signed [15:0] s3_order_qty,
     input  logic               s3_kill_switch,
+    input  logic [1:0]         s3_sim_fill,
 
-    // Stage 4 TX Egress
+    // Stage 4 TX Egress (Two-Sided Market Making)
     output logic               tx_valid,
-    output logic               tx_order_valid,
-    output logic               tx_cancel_valid,
-    output action_e            tx_action,
-    output logic               tx_side,
-    output logic signed [15:0] tx_price,
-    output logic signed [15:0] tx_qty,
     output logic signed [15:0] tx_ml_score,
-    output logic [4:0]         risk_reject_mask
+    output logic signed [15:0] bid_quote_px,
+    output logic signed [15:0] ask_quote_px,
+    output logic               bid_quote_valid,
+    output logic               ask_quote_valid,
+    output logic               cancel_bid,
+    output logic               cancel_ask,
+    output logic [4:0]         risk_reject_mask,
+    output logic signed [15:0] cur_pos_out
 );
 
     logic signed [15:0] cur_pos;
     logic [15:0]        rate_shift_reg;
 
-    logic               is_order_act;
-    logic               is_cancel_act;
-    logic signed [31:0] notional_w;
-    logic signed [31:0] signed_qty_w;
-    logic signed [31:0] next_pos_w;
-    logic signed [31:0] collar_diff_w;
+    logic signed [15:0] inv_skew_w;
+    logic signed [15:0] q_bid_raw_w, q_ask_w, q_bid_w;
+    logic               toxic_sell_w, toxic_buy_w;
+
+    logic signed [31:0] bid_notional_w, ask_notional_w;
+    logic               bid_pos_exceed_w, ask_pos_exceed_w;
+    logic               bid_collar_exceed_w, ask_collar_exceed_w;
     logic [4:0]         rate_count_w;
     logic [4:0]         mask_w;
-    logic               order_ok_w;
-    logic               cancel_ok_w;
+    logic               bid_hard_block_w, ask_hard_block_w;
+    logic               bid_ok_w, ask_ok_w;
+    logic               cxl_bid_w, cxl_ask_w;
+    logic signed [15:0] next_pos_w;
 
     always_comb begin
-        is_order_act  = (s3_action == ACT_QUOTE) || (s3_action == ACT_FIRE_IOC);
-        is_cancel_act = (s3_action == ACT_CANCEL_TOXIC);
+        inv_skew_w  = 16'(32'(cur_pos) >>> cfg_skew_shift);
+        q_bid_raw_w = clamp_s16(32'(s3_bid_px) - 32'(inv_skew_w));
+        q_ask_w     = clamp_s16(32'(s3_ask_px) - 32'(inv_skew_w));
+        q_bid_w     = (q_bid_raw_w >= q_ask_w) ? clamp_s16(32'(q_ask_w) - 32'sd1) : q_bid_raw_w;
 
-        notional_w    = 32'(s3_price) * 32'(s3_qty);
-        signed_qty_w  = (s3_side == 1'b0) ? 32'(s3_qty) : -32'(s3_qty);
-        next_pos_w    = 32'(cur_pos) + signed_qty_w;
-        collar_diff_w = abs_s32(32'(s3_price) - 32'(s3_mid_px));
+        toxic_sell_w = (s3_ml_score <= cfg_toxic_sell_thresh);
+        toxic_buy_w  = (s3_ml_score >= cfg_toxic_buy_thresh);
+
+        bid_notional_w      = 32'(q_bid_w) * 32'(s3_order_qty);
+        ask_notional_w      = 32'(q_ask_w) * 32'(s3_order_qty);
+        bid_pos_exceed_w    = (abs_s32(32'(cur_pos) + 32'(s3_order_qty)) > 32'(cfg_max_pos));
+        ask_pos_exceed_w    = (abs_s32(32'(cur_pos) - 32'(s3_order_qty)) > 32'(cfg_max_pos));
+        bid_collar_exceed_w = (abs_s32(32'(q_bid_w) - 32'(s3_mid_px)) > 32'(cfg_max_collar));
+        ask_collar_exceed_w = (abs_s32(32'(q_ask_w) - 32'(s3_mid_px)) > 32'(cfg_max_collar));
 
         rate_count_w = 5'd0;
         for (int i = 0; i < 16; i++) begin
@@ -61,13 +75,26 @@ module risk_gate
         end
 
         mask_w[0] = s3_kill_switch;
-        mask_w[1] = is_order_act && (notional_w > cfg_max_notional);
-        mask_w[2] = is_order_act && (abs_s32(next_pos_w) > 32'(cfg_max_pos));
-        mask_w[3] = is_order_act && (collar_diff_w > 32'(cfg_max_collar));
-        mask_w[4] = is_order_act && (rate_count_w >= cfg_max_rate);
+        mask_w[1] = (bid_notional_w > cfg_max_notional) || (ask_notional_w > cfg_max_notional);
+        mask_w[2] = bid_pos_exceed_w || ask_pos_exceed_w;
+        mask_w[3] = bid_collar_exceed_w || ask_collar_exceed_w;
+        mask_w[4] = (rate_count_w >= cfg_max_rate);
 
-        order_ok_w  = s3_valid && is_order_act && (mask_w == 5'b0);
-        cancel_ok_w = s3_valid && (is_cancel_act || s3_kill_switch);
+        bid_hard_block_w = s3_kill_switch || (bid_notional_w > cfg_max_notional) || bid_pos_exceed_w || bid_collar_exceed_w || (rate_count_w >= cfg_max_rate);
+        ask_hard_block_w = s3_kill_switch || (ask_notional_w > cfg_max_notional) || ask_pos_exceed_w || ask_collar_exceed_w || (rate_count_w >= cfg_max_rate);
+
+        bid_ok_w  = s3_valid && !toxic_sell_w && !bid_hard_block_w;
+        ask_ok_w  = s3_valid && !toxic_buy_w  && !ask_hard_block_w;
+        cxl_bid_w = s3_valid && (toxic_sell_w || s3_kill_switch);
+        cxl_ask_w = s3_valid && (toxic_buy_w  || s3_kill_switch);
+
+        if (s3_sim_fill == 2'd1 && bid_ok_w) begin
+            next_pos_w = clamp_s16(32'(cur_pos) + 32'(s3_order_qty));
+        end else if (s3_sim_fill == 2'd2 && ask_ok_w) begin
+            next_pos_w = clamp_s16(32'(cur_pos) - 32'(s3_order_qty));
+        end else begin
+            next_pos_w = cur_pos;
+        end
     end
 
     always_ff @(posedge clk) begin
@@ -75,39 +102,41 @@ module risk_gate
             cur_pos          <= 16'sd0;
             rate_shift_reg   <= 16'b0;
             tx_valid         <= 1'b0;
-            tx_order_valid   <= 1'b0;
-            tx_cancel_valid  <= 1'b0;
-            tx_action        <= ACT_NONE;
-            tx_side          <= 1'b0;
-            tx_price         <= 16'sd0;
-            tx_qty           <= 16'sd0;
             tx_ml_score      <= 16'sd0;
+            bid_quote_px     <= 16'sd0;
+            ask_quote_px     <= 16'sd0;
+            bid_quote_valid  <= 1'b0;
+            ask_quote_valid  <= 1'b0;
+            cancel_bid       <= 1'b0;
+            cancel_ask       <= 1'b0;
             risk_reject_mask <= 5'b0;
+            cur_pos_out      <= 16'sd0;
         end else begin
             tx_valid         <= s3_valid;
-            tx_order_valid   <= order_ok_w;
-            tx_cancel_valid  <= cancel_ok_w;
-            tx_action        <= s3_action;
-            tx_side          <= s3_side;
-            tx_price         <= s3_price;
-            tx_qty           <= s3_qty;
             tx_ml_score      <= s3_ml_score;
+            bid_quote_px     <= q_bid_w;
+            ask_quote_px     <= q_ask_w;
+            bid_quote_valid  <= bid_ok_w;
+            ask_quote_valid  <= ask_ok_w;
+            cancel_bid       <= cxl_bid_w;
+            cancel_ask       <= cxl_ask_w;
             risk_reject_mask <= mask_w;
+            cur_pos_out      <= next_pos_w;
 
             if (s3_valid) begin
-                if (order_ok_w && (s3_action == ACT_FIRE_IOC)) begin
-                    cur_pos <= clamp_s16(next_pos_w);
-                end
-                rate_shift_reg <= {rate_shift_reg[14:0], order_ok_w};
+                cur_pos        <= next_pos_w;
+                rate_shift_reg <= {rate_shift_reg[14:0], (bid_ok_w || ask_ok_w)};
             end
 
             // Inline Formal / SVA Safety Invariants
-            assert (!(s3_valid && s3_kill_switch && order_ok_w))
-                else $fatal(1, "SVA VIOLATION: Order approved while kill_switch asserted!");
-            assert (!(order_ok_w && (mask_w != 5'b0)))
-                else $fatal(1, "SVA VIOLATION: Order approved with non-zero risk_reject_mask!");
-            assert (!(order_ok_w && (notional_w > cfg_max_notional)))
-                else $fatal(1, "SVA VIOLATION: Order approved exceeding max_notional!");
+            assert (!(s3_valid && s3_kill_switch && (bid_ok_w || ask_ok_w)))
+                else $fatal(1, "SVA VIOLATION: Quote emitted while kill_switch asserted!");
+            assert (!(s3_valid && s3_kill_switch && !(cxl_bid_w && cxl_ask_w)))
+                else $fatal(1, "SVA VIOLATION: Kill switch failed to cancel both sides!");
+            assert (!(bid_ok_w && (toxic_sell_w || (bid_notional_w > cfg_max_notional) || bid_pos_exceed_w)))
+                else $fatal(1, "SVA VIOLATION: Bid quote violated toxic-sell or risk limit!");
+            assert (!(ask_ok_w && (toxic_buy_w || (ask_notional_w > cfg_max_notional) || ask_pos_exceed_w)))
+                else $fatal(1, "SVA VIOLATION: Ask quote violated toxic-buy or risk limit!");
         end
     end
 

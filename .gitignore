@@ -1,4 +1,6 @@
 obj_dir/
+engine-rs/target/
+data/
 *.vcd
 sim/vectors.csv
 sim/banks.csv

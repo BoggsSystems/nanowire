@@ -13,6 +13,7 @@ module nanowire_top
     input  logic signed [15:0] trade_signed_qty,
     input  logic signed [15:0] order_qty_in,
     input  logic               kill_switch_in,
+    input  logic [1:0]         sim_fill_in,
 
     // Out-of-Band Control / Ping-Pong SRAM Config
     input  logic               cfg_tree_we,
@@ -30,23 +31,25 @@ module nanowire_top
     input  logic signed [15:0] cfg_leaf3,
     input  logic               cfg_bank_swap,
 
-    input  logic signed [15:0] cfg_cancel_thresh,
-    input  logic signed [15:0] cfg_fire_thresh,
     input  logic signed [31:0] cfg_max_notional,
     input  logic signed [15:0] cfg_max_pos,
     input  logic signed [15:0] cfg_max_collar,
     input  logic [4:0]         cfg_max_rate,
+    input  logic [3:0]         cfg_skew_shift,
+    input  logic signed [15:0] cfg_toxic_sell_thresh,
+    input  logic signed [15:0] cfg_toxic_buy_thresh,
 
-    // TX Egress
+    // TX Egress (Two-Sided Market Making)
     output logic               tx_valid,
-    output logic               tx_order_valid,
-    output logic               tx_cancel_valid,
-    output logic [1:0]         tx_action,
-    output logic               tx_side,
-    output logic signed [15:0] tx_price,
-    output logic signed [15:0] tx_qty,
     output logic signed [15:0] tx_ml_score,
-    output logic [4:0]         risk_reject_mask
+    output logic signed [15:0] bid_quote_px,
+    output logic signed [15:0] ask_quote_px,
+    output logic               bid_quote_valid,
+    output logic               ask_quote_valid,
+    output logic               cancel_bid,
+    output logic               cancel_ask,
+    output logic [4:0]         risk_reject_mask,
+    output logic signed [15:0] cur_pos_out
 );
 
     // Stage 1 -> Stage 2
@@ -54,20 +57,21 @@ module nanowire_top
     logic signed [15:0] s1_bid_px, s1_bid_qty, s1_ask_px, s1_ask_qty;
     logic signed [15:0] s1_mid_px, s1_mid_delta, s1_trade_sq, s1_order_qty;
     logic               s1_kill_switch;
+    logic [1:0]         s1_sim_fill;
 
     // Stage 2 -> Stage 3
     logic               s2_valid;
     logic signed [15:0] s2_f0_spread, s2_f1_imbalance, s2_f2_ofi, s2_f3_vol;
     logic signed [15:0] s2_bid_px, s2_ask_px, s2_mid_px, s2_order_qty;
     logic               s2_kill_switch;
+    logic [1:0]         s2_sim_fill;
 
     // Stage 3 -> Stage 4
     logic               s3_valid;
     logic signed [15:0] s3_ml_score;
-    action_e            s3_action;
-    logic               s3_side;
-    logic signed [15:0] s3_price, s3_qty, s3_mid_px;
+    logic signed [15:0] s3_bid_px, s3_ask_px, s3_mid_px, s3_order_qty;
     logic               s3_kill_switch;
+    logic [1:0]         s3_sim_fill;
 
     gbdt_tree_t cfg_tree_packed;
     always_comb begin
@@ -94,6 +98,7 @@ module nanowire_top
         .trade_signed_qty (trade_signed_qty),
         .order_qty_in     (order_qty_in),
         .kill_switch_in   (kill_switch_in),
+        .sim_fill_in      (sim_fill_in),
         .s1_valid         (s1_valid),
         .s1_bid_px        (s1_bid_px),
         .s1_bid_qty       (s1_bid_qty),
@@ -103,7 +108,8 @@ module nanowire_top
         .s1_mid_delta     (s1_mid_delta),
         .s1_trade_sq      (s1_trade_sq),
         .s1_order_qty     (s1_order_qty),
-        .s1_kill_switch   (s1_kill_switch)
+        .s1_kill_switch   (s1_kill_switch),
+        .s1_sim_fill      (s1_sim_fill)
     );
 
     feature_engine u_feat (
@@ -119,6 +125,7 @@ module nanowire_top
         .s1_trade_sq     (s1_trade_sq),
         .s1_order_qty    (s1_order_qty),
         .s1_kill_switch  (s1_kill_switch),
+        .s1_sim_fill     (s1_sim_fill),
         .s2_valid        (s2_valid),
         .s2_f0_spread    (s2_f0_spread),
         .s2_f1_imbalance (s2_f1_imbalance),
@@ -128,66 +135,67 @@ module nanowire_top
         .s2_ask_px       (s2_ask_px),
         .s2_mid_px       (s2_mid_px),
         .s2_order_qty    (s2_order_qty),
-        .s2_kill_switch  (s2_kill_switch)
+        .s2_kill_switch  (s2_kill_switch),
+        .s2_sim_fill     (s2_sim_fill)
     );
 
     gbdt_inference u_gbdt (
-        .clk               (clk),
-        .rst_n             (rst_n),
-        .cfg_tree_we       (cfg_tree_we),
-        .cfg_bank_sel      (cfg_bank_sel),
-        .cfg_tree_idx      (cfg_tree_idx),
-        .cfg_tree_data     (cfg_tree_packed),
-        .cfg_bank_swap     (cfg_bank_swap),
-        .cfg_cancel_thresh (cfg_cancel_thresh),
-        .cfg_fire_thresh   (cfg_fire_thresh),
-        .s2_valid          (s2_valid),
-        .s2_f0_spread      (s2_f0_spread),
-        .s2_f1_imbalance   (s2_f1_imbalance),
-        .s2_f2_ofi         (s2_f2_ofi),
-        .s2_f3_vol         (s2_f3_vol),
-        .s2_bid_px         (s2_bid_px),
-        .s2_ask_px         (s2_ask_px),
-        .s2_mid_px         (s2_mid_px),
-        .s2_order_qty      (s2_order_qty),
-        .s2_kill_switch    (s2_kill_switch),
-        .s3_valid          (s3_valid),
-        .s3_ml_score       (s3_ml_score),
-        .s3_action         (s3_action),
-        .s3_side           (s3_side),
-        .s3_price          (s3_price),
-        .s3_qty            (s3_qty),
-        .s3_mid_px         (s3_mid_px),
-        .s3_kill_switch    (s3_kill_switch)
+        .clk             (clk),
+        .rst_n           (rst_n),
+        .cfg_tree_we     (cfg_tree_we),
+        .cfg_bank_sel    (cfg_bank_sel),
+        .cfg_tree_idx    (cfg_tree_idx),
+        .cfg_tree_data   (cfg_tree_packed),
+        .cfg_bank_swap   (cfg_bank_swap),
+        .s2_valid        (s2_valid),
+        .s2_f0_spread    (s2_f0_spread),
+        .s2_f1_imbalance (s2_f1_imbalance),
+        .s2_f2_ofi       (s2_f2_ofi),
+        .s2_f3_vol       (s2_f3_vol),
+        .s2_bid_px       (s2_bid_px),
+        .s2_ask_px       (s2_ask_px),
+        .s2_mid_px       (s2_mid_px),
+        .s2_order_qty    (s2_order_qty),
+        .s2_kill_switch  (s2_kill_switch),
+        .s2_sim_fill     (s2_sim_fill),
+        .s3_valid        (s3_valid),
+        .s3_ml_score     (s3_ml_score),
+        .s3_bid_px       (s3_bid_px),
+        .s3_ask_px       (s3_ask_px),
+        .s3_mid_px       (s3_mid_px),
+        .s3_order_qty    (s3_order_qty),
+        .s3_kill_switch  (s3_kill_switch),
+        .s3_sim_fill     (s3_sim_fill)
     );
 
-    action_e tx_action_e;
-    assign tx_action = tx_action_e;
-
     risk_gate u_risk (
-        .clk              (clk),
-        .rst_n            (rst_n),
-        .cfg_max_notional (cfg_max_notional),
-        .cfg_max_pos      (cfg_max_pos),
-        .cfg_max_collar   (cfg_max_collar),
-        .cfg_max_rate     (cfg_max_rate),
-        .s3_valid         (s3_valid),
-        .s3_ml_score      (s3_ml_score),
-        .s3_action        (s3_action),
-        .s3_side          (s3_side),
-        .s3_price         (s3_price),
-        .s3_qty           (s3_qty),
-        .s3_mid_px        (s3_mid_px),
-        .s3_kill_switch   (s3_kill_switch),
-        .tx_valid         (tx_valid),
-        .tx_order_valid   (tx_order_valid),
-        .tx_cancel_valid  (tx_cancel_valid),
-        .tx_action        (tx_action_e),
-        .tx_side          (tx_side),
-        .tx_price         (tx_price),
-        .tx_qty           (tx_qty),
-        .tx_ml_score      (tx_ml_score),
-        .risk_reject_mask (risk_reject_mask)
+        .clk                   (clk),
+        .rst_n                 (rst_n),
+        .cfg_max_notional      (cfg_max_notional),
+        .cfg_max_pos           (cfg_max_pos),
+        .cfg_max_collar        (cfg_max_collar),
+        .cfg_max_rate          (cfg_max_rate),
+        .cfg_skew_shift        (cfg_skew_shift),
+        .cfg_toxic_sell_thresh (cfg_toxic_sell_thresh),
+        .cfg_toxic_buy_thresh  (cfg_toxic_buy_thresh),
+        .s3_valid              (s3_valid),
+        .s3_ml_score           (s3_ml_score),
+        .s3_bid_px             (s3_bid_px),
+        .s3_ask_px             (s3_ask_px),
+        .s3_mid_px             (s3_mid_px),
+        .s3_order_qty          (s3_order_qty),
+        .s3_kill_switch        (s3_kill_switch),
+        .s3_sim_fill           (s3_sim_fill),
+        .tx_valid              (tx_valid),
+        .tx_ml_score           (tx_ml_score),
+        .bid_quote_px          (bid_quote_px),
+        .ask_quote_px          (ask_quote_px),
+        .bid_quote_valid       (bid_quote_valid),
+        .ask_quote_valid       (ask_quote_valid),
+        .cancel_bid            (cancel_bid),
+        .cancel_ask            (cancel_ask),
+        .risk_reject_mask      (risk_reject_mask),
+        .cur_pos_out           (cur_pos_out)
     );
 
 endmodule

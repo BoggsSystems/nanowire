@@ -10,8 +10,6 @@ module gbdt_inference
     input  logic [1:0]         cfg_tree_idx,
     input  gbdt_tree_t         cfg_tree_data,
     input  logic               cfg_bank_swap,
-    input  logic signed [15:0] cfg_cancel_thresh,
-    input  logic signed [15:0] cfg_fire_thresh,
 
     // From Stage 2 (Features)
     input  logic               s2_valid,
@@ -24,16 +22,17 @@ module gbdt_inference
     input  logic signed [15:0] s2_mid_px,
     input  logic signed [15:0] s2_order_qty,
     input  logic               s2_kill_switch,
+    input  logic [1:0]         s2_sim_fill,
 
     // Stage 3b Registered Output (2 cycles total)
     output logic               s3_valid,
     output logic signed [15:0] s3_ml_score,
-    output action_e            s3_action,
-    output logic               s3_side,
-    output logic signed [15:0] s3_price,
-    output logic signed [15:0] s3_qty,
+    output logic signed [15:0] s3_bid_px,
+    output logic signed [15:0] s3_ask_px,
     output logic signed [15:0] s3_mid_px,
-    output logic               s3_kill_switch
+    output logic signed [15:0] s3_order_qty,
+    output logic               s3_kill_switch,
+    output logic [1:0]         s3_sim_fill
 );
 
     // Dual-bank Ping-Pong SRAM: 2 banks x 4 depth-2 trees
@@ -74,23 +73,23 @@ module gbdt_inference
     // Cycle 3a registers (parallel tree evaluation)
     logic               s3a_valid;
     logic signed [15:0] s3a_leaf [4];
-    logic signed [15:0] s3a_f1_imb;
     logic signed [15:0] s3a_bid_px;
     logic signed [15:0] s3a_ask_px;
     logic signed [15:0] s3a_mid_px;
     logic signed [15:0] s3a_order_qty;
     logic               s3a_kill_switch;
+    logic [1:0]         s3a_sim_fill;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             active_bank     <= 1'b0;
             s3a_valid       <= 1'b0;
-            s3a_f1_imb      <= 16'sd0;
             s3a_bid_px      <= 16'sd0;
             s3a_ask_px      <= 16'sd0;
             s3a_mid_px      <= 16'sd0;
             s3a_order_qty   <= 16'sd0;
             s3a_kill_switch <= 1'b0;
+            s3a_sim_fill    <= 2'd0;
             for (int i = 0; i < 4; i++) begin
                 s3a_leaf[i] <= 16'sd0;
             end
@@ -103,12 +102,12 @@ module gbdt_inference
             end
 
             s3a_valid       <= s2_valid;
-            s3a_f1_imb      <= s2_f1_imbalance;
             s3a_bid_px      <= s2_bid_px;
             s3a_ask_px      <= s2_ask_px;
             s3a_mid_px      <= s2_mid_px;
             s3a_order_qty   <= s2_order_qty;
             s3a_kill_switch <= s2_kill_switch;
+            s3a_sim_fill    <= s2_sim_fill;
 
             for (int i = 0; i < 4; i++) begin
                 s3a_leaf[i] <= eval_tree_hw(
@@ -122,55 +121,34 @@ module gbdt_inference
         end
     end
 
-    // Cycle 3b combinational adder tree & action decode
+    // Cycle 3b combinational adder tree
     logic signed [31:0] score_sum_w;
     logic signed [15:0] score_clamped_w;
-    action_e            act_w;
-    logic               side_w;
-    logic signed [15:0] price_w;
-    logic signed [15:0] qty_w;
 
     always_comb begin
         score_sum_w = 32'(s3a_leaf[0]) + 32'(s3a_leaf[1]) + 32'(s3a_leaf[2]) + 32'(s3a_leaf[3]);
         score_clamped_w = clamp_s16(score_sum_w);
-
-        if (score_clamped_w <= cfg_cancel_thresh) begin
-            act_w   = ACT_CANCEL_TOXIC;
-            side_w  = 1'b0;
-            price_w = s3a_mid_px;
-            qty_w   = 16'sd0;
-        end else if (score_clamped_w >= cfg_fire_thresh) begin
-            act_w   = ACT_FIRE_IOC;
-            side_w  = (s3a_f1_imb >= 16'sd0) ? 1'b0 : 1'b1;
-            price_w = (side_w == 1'b0) ? s3a_ask_px : s3a_bid_px;
-            qty_w   = s3a_order_qty;
-        end else begin
-            act_w   = ACT_QUOTE;
-            side_w  = 1'b0;
-            price_w = s3a_bid_px;
-            qty_w   = s3a_order_qty;
-        end
     end
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             s3_valid       <= 1'b0;
             s3_ml_score    <= 16'sd0;
-            s3_action      <= ACT_NONE;
-            s3_side        <= 1'b0;
-            s3_price       <= 16'sd0;
-            s3_qty         <= 16'sd0;
+            s3_bid_px      <= 16'sd0;
+            s3_ask_px      <= 16'sd0;
             s3_mid_px      <= 16'sd0;
+            s3_order_qty   <= 16'sd0;
             s3_kill_switch <= 1'b0;
+            s3_sim_fill    <= 2'd0;
         end else begin
             s3_valid       <= s3a_valid;
             s3_ml_score    <= score_clamped_w;
-            s3_action      <= act_w;
-            s3_side        <= side_w;
-            s3_price       <= price_w;
-            s3_qty         <= qty_w;
+            s3_bid_px      <= s3a_bid_px;
+            s3_ask_px      <= s3a_ask_px;
             s3_mid_px      <= s3a_mid_px;
+            s3_order_qty   <= s3a_order_qty;
             s3_kill_switch <= s3a_kill_switch;
+            s3_sim_fill    <= s3a_sim_fill;
         end
     end
 

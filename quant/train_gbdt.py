@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Nanowire Quant Training Bridge: Train LightGBM & Export Quantized Bank 1 to spec/nanowire.json."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import lightgbm as lgb
+import numpy as np
+
+
+def clamp_s16(val: int) -> int:
+    return max(-32768, min(32767, int(val)))
+
+
+def generate_microstructure_stream(n_ticks: int = 20000, seed: int = 42):
+    rng = np.random.default_rng(seed)
+    mid = np.zeros(n_ticks, dtype=np.int32)
+    bid_px = np.zeros(n_ticks, dtype=np.int32)
+    ask_px = np.zeros(n_ticks, dtype=np.int32)
+    bid_qty = np.zeros(n_ticks, dtype=np.int32)
+    ask_qty = np.zeros(n_ticks, dtype=np.int32)
+    trade_sq = np.zeros(n_ticks, dtype=np.int32)
+
+    cur_mid = 10000
+    regime = 0  # 0=calm, +1=toxic_buy, -1=toxic_sell
+    regime_left = 0
+
+    for i in range(n_ticks):
+        if regime_left <= 0:
+            r = rng.random()
+            if r < 0.08:
+                regime = 1
+                regime_left = int(rng.integers(8, 22))
+            elif r < 0.16:
+                regime = -1
+                regime_left = int(rng.integers(8, 22))
+            else:
+                regime = 0
+                regime_left = int(rng.integers(25, 80))
+        regime_left -= 1
+
+        if regime == 1:
+            # Informed buyers sweeping asks -> future mid moves UP
+            cur_mid += int(rng.choice([0, 1, 1, 2]))
+            bq = int(rng.integers(28, 55))
+            aq = int(rng.integers(3, 14))
+            tsq = int(rng.integers(12, 32))
+            spread = int(rng.choice([2, 4]))
+        elif regime == -1:
+            # Informed sellers sweeping bids -> future mid moves DOWN
+            cur_mid += int(rng.choice([0, -1, -1, -2]))
+            bq = int(rng.integers(3, 14))
+            aq = int(rng.integers(28, 55))
+            tsq = int(rng.integers(-32, -12))
+            spread = int(rng.choice([2, 4]))
+        else:
+            cur_mid += int(rng.choice([-1, 0, 0, 0, 0, 1]))
+            bq = int(rng.integers(12, 36))
+            aq = int(rng.integers(12, 36))
+            tsq = int(rng.integers(-8, 9))
+            spread = int(rng.choice([2, 2, 4]))
+
+        mid[i] = cur_mid
+        bid_px[i] = cur_mid - (spread >> 1)
+        ask_px[i] = bid_px[i] + spread
+        bid_qty[i] = bq
+        ask_qty[i] = aq
+        trade_sq[i] = tsq
+
+    return bid_px, bid_qty, ask_px, ask_qty, trade_sq, mid
+
+
+def extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq):
+    n = len(bid_px)
+    X = np.zeros((n, 4), dtype=np.int32)
+    prev_mid = 0
+    ofi_acc = 0
+    vol_acc = 0
+    for i in range(n):
+        mid_px = (int(bid_px[i]) + int(ask_px[i])) >> 1
+        mid_delta = abs(mid_px - prev_mid)
+        prev_mid = mid_px
+
+        f0 = clamp_s16(int(ask_px[i]) - int(bid_px[i]))
+        f1 = clamp_s16(int(bid_qty[i]) - int(ask_qty[i]))
+        ofi_next = ofi_acc - (ofi_acc >> 2) + int(trade_sq[i])
+        vol_next = vol_acc - (vol_acc >> 2) + mid_delta
+        ofi_acc = ofi_next
+        vol_acc = vol_next
+
+        X[i, 0] = f0
+        X[i, 1] = f1
+        X[i, 2] = clamp_s16(ofi_next)
+        X[i, 3] = clamp_s16(vol_next)
+    return X
+
+
+def lgb_node_to_hw_tree(tree_structure: dict, scale: float) -> dict:
+    """Convert a LightGBM depth<=2 tree dict into fixed 4-leaf hardware gbdt_tree_t."""
+    def is_leaf(n: dict) -> bool:
+        return "leaf_value" in n
+
+    def q_leaf(v: float) -> int:
+        return clamp_s16(round(v * scale))
+
+    root = tree_structure
+    if is_leaf(root):
+        lv = q_leaf(root["leaf_value"])
+        return {
+            "root_feat": 0, "root_thresh": 0,
+            "left_feat": 0, "left_thresh": 0,
+            "right_feat": 0, "right_thresh": 0,
+            "leaves": [lv, lv, lv, lv],
+        }
+
+    rf = int(root["split_feature"])
+    rt = clamp_s16(math.floor(float(root["threshold"])))
+    left = root["left_child"]
+    right = root["right_child"]
+
+    if is_leaf(left):
+        lv = q_leaf(left["leaf_value"])
+        lf, lt, l0, l1 = 0, 0, lv, lv
+    else:
+        lf = int(left["split_feature"])
+        lt = clamp_s16(math.floor(float(left["threshold"])))
+        l0 = q_leaf(left["left_child"]["leaf_value"])
+        l1 = q_leaf(left["right_child"]["leaf_value"])
+
+    if is_leaf(right):
+        rv = q_leaf(right["leaf_value"])
+        rf2, rt2, l2, l3 = 0, 0, rv, rv
+    else:
+        rf2 = int(right["split_feature"])
+        rt2 = clamp_s16(math.floor(float(right["threshold"])))
+        l2 = q_leaf(right["left_child"]["leaf_value"])
+        l3 = q_leaf(right["right_child"]["leaf_value"])
+
+    return {
+        "root_feat": rf,
+        "root_thresh": rt,
+        "left_feat": lf,
+        "left_thresh": lt,
+        "right_feat": rf2,
+        "right_thresh": rt2,
+        "leaves": [l0, l1, l2, l3],
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ticks", type=int, default=20000)
+    parser.add_argument("--horizon", type=int, default=5)
+    args = parser.parse_args()
+
+    bid_px, bid_qty, ask_px, ask_qty, trade_sq, mid = generate_microstructure_stream(args.ticks, seed=42)
+    X = extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq)
+
+    # Target: forward mid-price move over next `horizon` ticks (adverse selection proxy)
+    y = np.zeros(args.ticks, dtype=np.float32)
+    y[:-args.horizon] = mid[args.horizon:] - mid[:-args.horizon]
+
+    split = int(args.ticks * 0.7)
+    X_train, y_train = X[:split], y[:split]
+    X_test, y_test = X[split:-args.horizon], y[split:-args.horizon]
+
+    model = lgb.LGBMRegressor(
+        n_estimators=4,
+        max_depth=2,
+        num_leaves=4,
+        learning_rate=0.35,
+        min_child_samples=50,
+        subsample=1.0,
+        random_state=42,
+        verbose=-1,
+    )
+    model.fit(X_train, y_train)
+
+    preds = model.predict(X_test)
+    corr = float(np.corrcoef(preds, y_test)[0, 1])
+
+    dump = model.booster_.dump_model()
+    # Scale leaves so toxic bursts cleanly cross +/-18 threshold in hardware
+    scale = 12.0
+    hw_trees = [lgb_node_to_hw_tree(t["tree_structure"], scale) for t in dump["tree_info"]]
+
+    spec_path = Path(__file__).resolve().parent.parent / "spec" / "nanowire.json"
+    with spec_path.open() as f:
+        spec = json.load(f)
+
+    spec["banks"][1] = hw_trees
+    with spec_path.open("w") as f:
+        json.dump(spec, f, indent=2)
+        f.write("\n")
+
+    print("==========================================================")
+    print("  NANOWIRE QUANT BRIDGE (LightGBM -> spec/nanowire.json)")
+    print("==========================================================")
+    print(f"  Training Ticks     : {split} | Test Ticks: {len(X_test)}")
+    print(f"  Out-of-Sample Corr : {corr:.4f} (forward {args.horizon}-tick move)")
+    print(f"  Exported Bank 1    : 4 depth-2 quantized trees (scale={scale})")
+    print("==========================================================")
+
+
+if __name__ == "__main__":
+    main()

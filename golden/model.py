@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nanowire Phase-0 Bit-Exact Fixed-Point Golden Model & Vector Generator."""
+"""Nanowire Phase-0 Bit-Exact Fixed-Point Market-Making Golden Model & Vector Generator."""
 
 from __future__ import annotations
 
@@ -7,11 +7,6 @@ import csv
 import json
 import random
 from pathlib import Path
-
-ACT_NONE = 0
-ACT_QUOTE = 1
-ACT_CANCEL_TOXIC = 2
-ACT_FIRE_IOC = 3
 
 
 def clamp_s16(val: int) -> int:
@@ -57,6 +52,7 @@ class NanowireGoldenModel:
         order_qty_in: int,
         kill_switch: int,
         bank_swap: int,
+        sim_fill: int = 0,
     ) -> dict:
         # Stage 1: Hardware LOB
         mid_px = clamp_s16((bid_px + ask_px) >> 1)
@@ -80,61 +76,76 @@ class NanowireGoldenModel:
         trees = self.banks[self.active_bank]
         ml_score = clamp_s16(sum(eval_tree(t, feats) for t in trees))
 
-        if ml_score <= self.risk["cancel_thresh"]:
-            action = ACT_CANCEL_TOXIC
-            side = 0
-            price = mid_px
-            qty = 0
-        elif ml_score >= self.risk["fire_thresh"]:
-            action = ACT_FIRE_IOC
-            side = 0 if f1_imbalance >= 0 else 1
-            price = ask_px if side == 0 else bid_px
-            qty = order_qty_in
-        else:
-            action = ACT_QUOTE
-            side = 0
-            price = bid_px
-            qty = order_qty_in
+        # Stage 4: Two-Sided Inventory-Skewing Quote & Downstream Risk Firewall
+        skew_shift = self.risk["skew_shift"]
+        inv_skew = self.cur_pos >> skew_shift
 
-        # Stage 4: Downstream Formally Verified Risk Gate
-        is_order_act = action in (ACT_QUOTE, ACT_FIRE_IOC)
-        is_cancel_act = action == ACT_CANCEL_TOXIC
+        q_bid_px = clamp_s16(bid_px - inv_skew)
+        q_ask_px = clamp_s16(ask_px - inv_skew)
+        if q_bid_px >= q_ask_px:
+            q_bid_px = clamp_s16(q_ask_px - 1)
 
-        notional = price * qty
-        signed_qty = qty if side == 0 else -qty
-        next_pos = self.cur_pos + signed_qty
-        collar_diff = abs(price - mid_px)
+        toxic_sell = 1 if ml_score <= self.risk["toxic_sell_thresh"] else 0
+        toxic_buy = 1 if ml_score >= self.risk["toxic_buy_thresh"] else 0
+
+        bid_notional = q_bid_px * order_qty_in
+        ask_notional = q_ask_px * order_qty_in
+        bid_pos_exceed = abs(self.cur_pos + order_qty_in) > self.risk["max_pos"]
+        ask_pos_exceed = abs(self.cur_pos - order_qty_in) > self.risk["max_pos"]
+        bid_collar_exceed = abs(q_bid_px - mid_px) > self.risk["max_collar"]
+        ask_collar_exceed = abs(q_ask_px - mid_px) > self.risk["max_collar"]
         rate_count = sum(self.rate_window)
 
         mask = 0
         if kill_switch:
             mask |= 1 << 0
-        if is_order_act and notional > self.risk["max_notional"]:
+        if (bid_notional > self.risk["max_notional"]) or (ask_notional > self.risk["max_notional"]):
             mask |= 1 << 1
-        if is_order_act and abs(next_pos) > self.risk["max_pos"]:
+        if bid_pos_exceed or ask_pos_exceed:
             mask |= 1 << 2
-        if is_order_act and collar_diff > self.risk["max_collar"]:
+        if bid_collar_exceed or ask_collar_exceed:
             mask |= 1 << 3
-        if is_order_act and rate_count >= self.risk["max_rate"]:
+        if rate_count >= self.risk["max_rate"]:
             mask |= 1 << 4
 
-        tx_order_valid = 1 if (is_order_act and mask == 0) else 0
-        tx_cancel_valid = 1 if (is_cancel_act or kill_switch) else 0
+        bid_hard_block = (
+            kill_switch
+            or (bid_notional > self.risk["max_notional"])
+            or bid_pos_exceed
+            or bid_collar_exceed
+            or (rate_count >= self.risk["max_rate"])
+        )
+        ask_hard_block = (
+            kill_switch
+            or (ask_notional > self.risk["max_notional"])
+            or ask_pos_exceed
+            or ask_collar_exceed
+            or (rate_count >= self.risk["max_rate"])
+        )
 
-        if tx_order_valid and action == ACT_FIRE_IOC:
-            self.cur_pos = clamp_s16(next_pos)
+        bid_quote_valid = 1 if ((not toxic_sell) and (not bid_hard_block)) else 0
+        ask_quote_valid = 1 if ((not toxic_buy) and (not ask_hard_block)) else 0
+        cancel_bid = 1 if (toxic_sell or kill_switch) else 0
+        cancel_ask = 1 if (toxic_buy or kill_switch) else 0
 
-        self.rate_window = [tx_order_valid] + self.rate_window[:-1]
+        if sim_fill == 1 and bid_quote_valid:
+            self.cur_pos = clamp_s16(self.cur_pos + order_qty_in)
+        elif sim_fill == 2 and ask_quote_valid:
+            self.cur_pos = clamp_s16(self.cur_pos - order_qty_in)
+
+        any_quote = 1 if (bid_quote_valid or ask_quote_valid) else 0
+        self.rate_window = [any_quote] + self.rate_window[:-1]
 
         return {
             "ml_score": ml_score,
-            "tx_action": action,
-            "tx_side": side,
-            "tx_price": price,
-            "tx_qty": qty,
-            "tx_order_valid": tx_order_valid,
-            "tx_cancel_valid": tx_cancel_valid,
+            "bid_quote_px": q_bid_px,
+            "ask_quote_px": q_ask_px,
+            "bid_quote_valid": bid_quote_valid,
+            "ask_quote_valid": ask_quote_valid,
+            "cancel_bid": cancel_bid,
+            "cancel_ask": cancel_ask,
             "risk_reject_mask": mask,
+            "cur_pos_out": self.cur_pos,
         }
 
 
@@ -143,48 +154,48 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
     vectors = []
     mid = 1000
     for i in range(num_ticks):
-        # Default healthy tick
         mid += rng.choice([-1, 0, 0, 0, 1])
-        spread = rng.choice([1, 2, 2, 4])
+        spread = rng.choice([2, 2, 4, 4])
         bid_px = mid - (spread >> 1)
         ask_px = bid_px + spread
         bid_qty = rng.randint(10, 40)
         ask_qty = rng.randint(10, 40)
-        trade_sq = rng.randint(-12, 12)
+        trade_sq = rng.randint(-10, 10)
         order_qty = 10
         kill_sw = 0
         bank_swap = 1 if i == 400 else 0
+        sim_fill = 0
 
-        # Regime 1: Toxic flow sweep (ticks 150..180)
-        if 150 <= i <= 180:
+        # Regime 1: Normal two-sided fills accumulating positive inventory (ticks 40..65)
+        if 40 <= i <= 65 and (i % 2 == 0):
+            sim_fill = 1  # bid fills -> cur_pos climbs -> triggers inventory skew & max_pos guard
+        # Regime 2: Toxic sell sweep (ticks 150..180) -> cancels bid
+        elif 150 <= i <= 180:
             bid_qty = 5
             ask_qty = 35
             trade_sq = -25
-
-        # Regime 2: Strong bullish alpha burst (ticks 250..290) -> triggers IOC & rate limit
+        # Regime 3: Toxic buy sweep (ticks 250..290) -> cancels ask
         elif 250 <= i <= 290:
             bid_qty = 45
             ask_qty = 5
             trade_sq = 25
-            order_qty = 15
-
-        # Regime 3: Post-swap Bank 1 regime (ticks 410..450)
+        # Regime 4: Unwind inventory via ask fills (ticks 310..335)
+        elif 310 <= i <= 335 and (i % 2 == 0):
+            sim_fill = 2
+        # Regime 5: Post-swap Bank 1 regime (ticks 410..450)
         elif 410 <= i <= 450:
             bid_qty = 35
             ask_qty = 10
             trade_sq = 20
-
-        # Regime 4: Explicit notional breach (tick 600..605)
+        # Regime 6: Notional breach (ticks 600..605)
         elif 600 <= i <= 605:
-            order_qty = 600  # 1000 * 600 = 600,000 > 500,000
-
-        # Regime 5: Explicit price collar breach (tick 650..655)
+            order_qty = 600
+        # Regime 7: Price collar breach (ticks 650..655)
         elif 650 <= i <= 655:
             bid_px = mid - 60
             ask_px = mid + 60
             order_qty = 5
-
-        # Regime 6: Hardware kill-switch assertion (ticks 750..760)
+        # Regime 8: Hardware kill-switch assertion (ticks 750..760)
         elif 750 <= i <= 760:
             kill_sw = 1
 
@@ -199,6 +210,7 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
                 "order_qty_in": order_qty,
                 "kill_switch": kill_sw,
                 "bank_swap": bank_swap,
+                "sim_fill": sim_fill,
             }
         )
     return vectors
@@ -213,7 +225,6 @@ def main() -> None:
     with spec_path.open() as f:
         spec = json.load(f)
 
-    # Emit banks & risk config for C++ Verilator testbench
     banks_path = sim_dir / "banks.csv"
     with banks_path.open("w", newline="") as f:
         w = csv.writer(f)
@@ -225,8 +236,9 @@ def main() -> None:
                 r["max_pos"],
                 r["max_collar"],
                 r["max_rate"],
-                r["cancel_thresh"],
-                r["fire_thresh"],
+                r["skew_shift"],
+                r["toxic_sell_thresh"],
+                r["toxic_buy_thresh"],
             ]
         )
         for b_idx, bank in enumerate(spec["banks"]):
@@ -262,14 +274,16 @@ def main() -> None:
         "order_qty_in",
         "kill_switch",
         "bank_swap",
+        "sim_fill",
         "ml_score",
-        "tx_action",
-        "tx_side",
-        "tx_price",
-        "tx_qty",
-        "tx_order_valid",
-        "tx_cancel_valid",
+        "bid_quote_px",
+        "ask_quote_px",
+        "bid_quote_valid",
+        "ask_quote_valid",
+        "cancel_bid",
+        "cancel_ask",
         "risk_reject_mask",
+        "cur_pos_out",
     ]
     with vec_path.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
@@ -284,6 +298,7 @@ def main() -> None:
                 v["order_qty_in"],
                 v["kill_switch"],
                 v["bank_swap"],
+                v["sim_fill"],
             )
             w.writerow({**v, **out})
 

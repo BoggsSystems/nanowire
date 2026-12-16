@@ -3,61 +3,127 @@
     "max_notional": 500000,
     "max_pos": 100,
     "max_collar": 25,
-    "max_rate": 8,
-    "cancel_thresh": -20,
-    "fire_thresh": 25
+    "max_rate": 12,
+    "quote_qty": 10,
+    "skew_shift": 3,
+    "toxic_sell_thresh": -18,
+    "toxic_buy_thresh": 18
   },
   "banks": [
     [
       {
-        "root_feat": 2, "root_thresh": -10,
-        "left_feat": 1, "left_thresh": -5,
-        "right_feat": 1, "right_thresh": 10,
-        "leaves": [-15, -6, 2, 12]
+        "root_feat": 2,
+        "root_thresh": -10,
+        "left_feat": 1,
+        "left_thresh": -5,
+        "right_feat": 1,
+        "right_thresh": 10,
+        "leaves": [
+          -15,
+          -6,
+          2,
+          12
+        ]
       },
       {
-        "root_feat": 1, "root_thresh": 0,
-        "left_feat": 3, "left_thresh": 8,
-        "right_feat": 0, "right_thresh": 2,
-        "leaves": [-4, -12, 10, 4]
+        "root_feat": 1,
+        "root_thresh": 0,
+        "left_feat": 3,
+        "left_thresh": 8,
+        "right_feat": 0,
+        "right_thresh": 2,
+        "leaves": [
+          -4,
+          -12,
+          10,
+          4
+        ]
       },
       {
-        "root_feat": 3, "root_thresh": 10,
-        "left_feat": 2, "left_thresh": 8,
-        "right_feat": 2, "right_thresh": -5,
-        "leaves": [0, 8, -10, 3]
+        "root_feat": 3,
+        "root_thresh": 10,
+        "left_feat": 2,
+        "left_thresh": 8,
+        "right_feat": 2,
+        "right_thresh": -5,
+        "leaves": [
+          0,
+          8,
+          -10,
+          3
+        ]
       },
       {
-        "root_feat": 0, "root_thresh": 3,
-        "left_feat": 2, "left_thresh": 12,
-        "right_feat": 1, "right_thresh": -10,
-        "leaves": [-2, 10, -8, 1]
+        "root_feat": 0,
+        "root_thresh": 3,
+        "left_feat": 2,
+        "left_thresh": 12,
+        "right_feat": 1,
+        "right_thresh": -10,
+        "leaves": [
+          -2,
+          10,
+          -8,
+          1
+        ]
       }
     ],
     [
       {
-        "root_feat": 2, "root_thresh": 0,
-        "left_feat": 1, "left_thresh": 0,
-        "right_feat": 1, "right_thresh": 5,
-        "leaves": [-18, -8, 6, 16]
+        "root_feat": 1,
+        "root_thresh": 23,
+        "left_feat": 1,
+        "left_thresh": -24,
+        "right_feat": 2,
+        "right_thresh": 62,
+        "leaves": [
+          -15,
+          0,
+          21,
+          13
+        ]
       },
       {
-        "root_feat": 1, "root_thresh": 5,
-        "left_feat": 2, "left_thresh": -8,
-        "right_feat": 0, "right_thresh": 3,
-        "leaves": [-10, 2, 12, 6]
+        "root_feat": 2,
+        "root_thresh": 23,
+        "left_feat": 1,
+        "left_thresh": -23,
+        "right_feat": 1,
+        "right_thresh": 16,
+        "leaves": [
+          -10,
+          0,
+          1,
+          11
+        ]
       },
       {
-        "root_feat": 3, "root_thresh": 6,
-        "left_feat": 0, "left_thresh": 2,
-        "right_feat": 2, "right_thresh": 0,
-        "leaves": [4, 1, -12, 8]
+        "root_feat": 2,
+        "root_thresh": -20,
+        "left_feat": 1,
+        "left_thresh": -16,
+        "right_feat": 2,
+        "right_thresh": 20,
+        "leaves": [
+          -8,
+          0,
+          0,
+          5
+        ]
       },
       {
-        "root_feat": 2, "root_thresh": 15,
-        "left_feat": 3, "left_thresh": 12,
-        "right_feat": 1, "right_thresh": 0,
-        "leaves": [-3, -9, 4, 14]
+        "root_feat": 1,
+        "root_thresh": 21,
+        "left_feat": 2,
+        "left_thresh": -20,
+        "right_feat": 2,
+        "right_thresh": 13,
+        "leaves": [
+          -4,
+          0,
+          1,
+          5
+        ]
       }
     ]
   ]

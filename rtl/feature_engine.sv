@@ -15,6 +15,7 @@ module feature_engine
     input  logic signed [15:0] s1_trade_sq,
     input  logic signed [15:0] s1_order_qty,
     input  logic               s1_kill_switch,
+    input  logic [1:0]         s1_sim_fill,
 
     // Stage 2 Registered Output
     output logic               s2_valid,
@@ -26,7 +27,8 @@ module feature_engine
     output logic signed [15:0] s2_ask_px,
     output logic signed [15:0] s2_mid_px,
     output logic signed [15:0] s2_order_qty,
-    output logic               s2_kill_switch
+    output logic               s2_kill_switch,
+    output logic [1:0]         s2_sim_fill
 );
 
     logic signed [31:0] ofi_acc, vol_acc;
@@ -54,6 +56,7 @@ module feature_engine
             s2_mid_px       <= 16'sd0;
             s2_order_qty    <= 16'sd0;
             s2_kill_switch  <= 1'b0;
+            s2_sim_fill     <= 2'd0;
         end else begin
             s2_valid        <= s1_valid;
             s2_f0_spread    <= clamp_s16(spread_w);
@@ -65,6 +68,7 @@ module feature_engine
             s2_mid_px       <= s1_mid_px;
             s2_order_qty    <= s1_order_qty;
             s2_kill_switch  <= s1_kill_switch;
+            s2_sim_fill     <= s1_sim_fill;
             if (s1_valid) begin
                 ofi_acc <= ofi_next_w;
                 vol_acc <= vol_next_w;
