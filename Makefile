@@ -8,7 +8,7 @@ RTL_SRCS = \
 	rtl/risk_gate.sv \
 	rtl/nanowire_top.sv
 
-.PHONY: quant sim tracker rust all clean
+.PHONY: quant sim tracker rust control-test all clean
 
 quant:
 	python3 quant/train_gbdt.py
@@ -28,7 +28,10 @@ rust:
 	cd engine-rs && cargo build --release --offline
 	./engine-rs/target/release/nanowire-engine --all sim/banks.csv sim/vectors.csv
 
-all: quant sim rust
+control-test:
+	python3 control-plane/test_control_plane.py
+
+all: quant sim rust control-test
 
 clean:
 	rm -rf obj_dir obj_dir_tracker engine-rs/target sim/vectors.csv sim/banks.csv *.vcd

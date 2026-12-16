@@ -1,0 +1,31 @@
+{
+  "appliance_id": "NW-1000-NY4-01",
+  "op_mode": "SHADOW_TAP",
+  "failover_policy": "FAIL_CLOSED",
+  "ptp_max_drift_ns": 50,
+  "venues": {
+    "local_mm": "kraken_pro_v2",
+    "lead_consensus": ["binance_futures", "okx", "coinbase", "hyperliquid"]
+  },
+  "symbols": [
+    {"symbol": "BTC/USD", "tick_scale": 10.0, "qty_mult": 1000.0, "skew_shift": 3},
+    {"symbol": "ETH/USD", "tick_scale": 100.0, "qty_mult": 100.0, "skew_shift": 3},
+    {"symbol": "SOL/USD", "tick_scale": 100.0, "qty_mult": 10.0, "skew_shift": 3},
+    {"symbol": "XRP/USD", "tick_scale": 10000.0, "qty_mult": 1.0, "skew_shift": 3},
+    {"symbol": "LINK/USD", "tick_scale": 1000.0, "qty_mult": 10.0, "skew_shift": 3}
+  ],
+  "rbac": {
+    "four_eyes_required_for_risk_raise": true,
+    "model_hmac_secret": "nanowire-local-dev-secret-v1",
+    "tokens": {
+      "tok-it-ops": {"user": "ops_lead", "role": "it_ops"},
+      "tok-quant": {"user": "quant_pm", "role": "quant"},
+      "tok-risk-1": {"user": "cro_alice", "role": "risk_officer"},
+      "tok-risk-2": {"user": "cro_bob", "role": "risk_officer"}
+    }
+  },
+  "auto_rollback": {
+    "enabled": true,
+    "max_risk_trips_window": 5
+  }
+}

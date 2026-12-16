@@ -43,6 +43,7 @@ module nanowire_top
     input  logic [3:0]         cfg_skew_shift,
     input  logic signed [15:0] cfg_toxic_sell_thresh,
     input  logic signed [15:0] cfg_toxic_buy_thresh,
+    input  logic [1:0]         cfg_op_mode,
 
     // TX Egress (Two-Sided Market Making + Epoch/Rollback Telemetry)
     output logic               tx_valid,
@@ -57,7 +58,10 @@ module nanowire_top
     output logic signed [15:0] cur_pos_out,
     output logic               tx_bank_epoch,
     output logic               tx_rollback_event,
-    output logic               swap_rejected
+    output logic               swap_rejected,
+    output logic               tx_laser_en,
+    output logic               shadow_cancel_bid,
+    output logic               shadow_cancel_ask
 );
 
     // Stage 1 -> Stage 2
@@ -204,6 +208,7 @@ module nanowire_top
         .cfg_skew_shift        (cfg_skew_shift),
         .cfg_toxic_sell_thresh (cfg_toxic_sell_thresh),
         .cfg_toxic_buy_thresh  (cfg_toxic_buy_thresh),
+        .cfg_op_mode           (cfg_op_mode),
         .s3_valid              (s3_valid),
         .s3_ml_score           (s3_ml_score),
         .s3_bid_px             (s3_bid_px),
@@ -225,7 +230,10 @@ module nanowire_top
         .risk_reject_mask      (risk_reject_mask),
         .cur_pos_out           (cur_pos_out),
         .tx_bank_epoch         (tx_bank_epoch),
-        .tx_rollback_event     (tx_rollback_event)
+        .tx_rollback_event     (tx_rollback_event),
+        .tx_laser_en           (tx_laser_en),
+        .shadow_cancel_bid     (shadow_cancel_bid),
+        .shadow_cancel_ask     (shadow_cancel_ask)
     );
 
 endmodule

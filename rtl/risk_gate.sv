@@ -12,6 +12,7 @@ module risk_gate
     input  logic [3:0]         cfg_skew_shift,
     input  logic signed [15:0] cfg_toxic_sell_thresh,
     input  logic signed [15:0] cfg_toxic_buy_thresh,
+    input  logic [1:0]         cfg_op_mode, // 0=SHADOW_TAP, 1=RISK_FIREWALL_ONLY, 2=FULL_SHIELD
 
     // From Stage 3 (GBDT Inference)
     input  logic               s3_valid,
@@ -37,7 +38,10 @@ module risk_gate
     output logic [4:0]         risk_reject_mask,
     output logic signed [15:0] cur_pos_out,
     output logic               tx_bank_epoch,
-    output logic               tx_rollback_event
+    output logic               tx_rollback_event,
+    output logic               tx_laser_en,
+    output logic               shadow_cancel_bid,
+    output logic               shadow_cancel_ask
 );
 
     logic signed [15:0] cur_pos;
@@ -55,6 +59,9 @@ module risk_gate
     logic               bid_hard_block_w, ask_hard_block_w;
     logic               bid_ok_w, ask_ok_w;
     logic               cxl_bid_w, cxl_ask_w;
+    logic               laser_en_w;
+    logic               live_bid_ok_w, live_ask_ok_w;
+    logic               live_cxl_bid_w, live_cxl_ask_w;
     logic signed [15:0] next_pos_w;
 
     always_comb begin
@@ -92,6 +99,27 @@ module risk_gate
         cxl_bid_w = s3_valid && (toxic_sell_w || s3_kill_switch);
         cxl_ask_w = s3_valid && (toxic_buy_w  || s3_kill_switch);
 
+        // Operating Mode Gate: SHADOW_TAP (0) physically disables live TX laser
+        laser_en_w = (cfg_op_mode != 2'd0);
+        if (cfg_op_mode == 2'd0) begin
+            live_bid_ok_w  = 1'b0;
+            live_ask_ok_w  = 1'b0;
+            live_cxl_bid_w = 1'b0;
+            live_cxl_ask_w = 1'b0;
+        end else if (cfg_op_mode == 2'd1) begin
+            // RISK_FIREWALL_ONLY: hard risk limits & kill-switch enforced; AI cancels shadow-only
+            live_bid_ok_w  = s3_valid && !bid_hard_block_w;
+            live_ask_ok_w  = s3_valid && !ask_hard_block_w;
+            live_cxl_bid_w = s3_valid && s3_kill_switch;
+            live_cxl_ask_w = s3_valid && s3_kill_switch;
+        end else begin
+            // FULL_SHIELD (2): full autonomous anti-sniping reflex armed
+            live_bid_ok_w  = bid_ok_w;
+            live_ask_ok_w  = ask_ok_w;
+            live_cxl_bid_w = cxl_bid_w;
+            live_cxl_ask_w = cxl_ask_w;
+        end
+
         if (s3_sim_fill == 2'd1 && bid_ok_w) begin
             next_pos_w = clamp_s16(32'(cur_pos) + 32'(s3_order_qty));
         end else if (s3_sim_fill == 2'd2 && ask_ok_w) begin
@@ -117,19 +145,25 @@ module risk_gate
             cur_pos_out       <= 16'sd0;
             tx_bank_epoch     <= 1'b0;
             tx_rollback_event <= 1'b0;
+            tx_laser_en       <= 1'b0;
+            shadow_cancel_bid <= 1'b0;
+            shadow_cancel_ask <= 1'b0;
         end else begin
             tx_valid          <= s3_valid;
             tx_ml_score       <= s3_ml_score;
             bid_quote_px      <= q_bid_w;
             ask_quote_px      <= q_ask_w;
-            bid_quote_valid   <= bid_ok_w;
-            ask_quote_valid   <= ask_ok_w;
-            cancel_bid        <= cxl_bid_w;
-            cancel_ask        <= cxl_ask_w;
+            bid_quote_valid   <= live_bid_ok_w;
+            ask_quote_valid   <= live_ask_ok_w;
+            cancel_bid        <= live_cxl_bid_w;
+            cancel_ask        <= live_cxl_ask_w;
             risk_reject_mask  <= mask_w;
             cur_pos_out       <= next_pos_w;
             tx_bank_epoch     <= s3_bank_epoch;
             tx_rollback_event <= s3_rollback_event;
+            tx_laser_en       <= laser_en_w;
+            shadow_cancel_bid <= cxl_bid_w;
+            shadow_cancel_ask <= cxl_ask_w;
 
             if (s3_valid) begin
                 cur_pos        <= next_pos_w;
@@ -137,14 +171,16 @@ module risk_gate
             end
 
             // Inline Formal / SVA Safety Invariants
-            assert (!(s3_valid && s3_kill_switch && (bid_ok_w || ask_ok_w)))
+            assert (!((cfg_op_mode == 2'd0) && (laser_en_w || live_bid_ok_w || live_ask_ok_w || live_cxl_bid_w || live_cxl_ask_w)))
+                else $fatal(1, "SVA VIOLATION: Live TX enabled in SHADOW_TAP mode!");
+            assert (!(s3_valid && s3_kill_switch && (live_bid_ok_w || live_ask_ok_w)))
                 else $fatal(1, "SVA VIOLATION: Quote emitted while kill_switch asserted!");
-            assert (!(s3_valid && s3_kill_switch && !(cxl_bid_w && cxl_ask_w)))
+            assert (!(s3_valid && s3_kill_switch && laser_en_w && !(live_cxl_bid_w && live_cxl_ask_w)))
                 else $fatal(1, "SVA VIOLATION: Kill switch failed to cancel both sides!");
-            assert (!(bid_ok_w && (toxic_sell_w || (bid_notional_w > cfg_max_notional) || bid_pos_exceed_w)))
-                else $fatal(1, "SVA VIOLATION: Bid quote violated toxic-sell or risk limit!");
-            assert (!(ask_ok_w && (toxic_buy_w || (ask_notional_w > cfg_max_notional) || ask_pos_exceed_w)))
-                else $fatal(1, "SVA VIOLATION: Ask quote violated toxic-buy or risk limit!");
+            assert (!(live_bid_ok_w && ((bid_notional_w > cfg_max_notional) || bid_pos_exceed_w)))
+                else $fatal(1, "SVA VIOLATION: Bid quote violated hard risk limit!");
+            assert (!(live_ask_ok_w && ((ask_notional_w > cfg_max_notional) || ask_pos_exceed_w)))
+                else $fatal(1, "SVA VIOLATION: Ask quote violated hard risk limit!");
         end
     end
 

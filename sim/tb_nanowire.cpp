@@ -171,7 +171,26 @@ int main(int argc, char** argv) {
     dut->cfg_skew_shift        = risk.skew_shift;
     dut->cfg_toxic_sell_thresh = static_cast<uint16_t>(risk.toxic_sell_thresh);
     dut->cfg_toxic_buy_thresh  = static_cast<uint16_t>(risk.toxic_buy_thresh);
+    dut->cfg_op_mode           = 0; // Start in SHADOW_TAP
 
+    for (int i = 0; i < 4; ++i) step_clk(dut);
+    dut->rst_n = 1;
+
+    // Test 1: Hardware SHADOW_TAP (mode 0) must physically disable TX laser & live egress
+    for (int k = 0; k < 6; ++k) {
+        dut->tick_valid = (k < 2) ? 1 : 0;
+        dut->bid_px = 1000; dut->ask_px = 1002; dut->bid_qty = 20; dut->ask_qty = 20; dut->order_qty_in = 10;
+        step_clk(dut);
+        if (dut->tx_laser_en || dut->bid_quote_valid || dut->ask_quote_valid || dut->cancel_bid || dut->cancel_ask) {
+            std::cerr << "ERROR: Live TX asserted during SHADOW_TAP hardware lockout!\n";
+            return 1;
+        }
+    }
+
+    // Clean reset into FULL_SHIELD (mode 2) before programming & 1024-tick parity run
+    dut->rst_n = 0;
+    dut->tick_valid = 0;
+    dut->cfg_op_mode = 2;
     for (int i = 0; i < 4; ++i) step_clk(dut);
     dut->rst_n = 1;
     step_clk(dut);
@@ -195,7 +214,7 @@ int main(int argc, char** argv) {
     }
     dut->cfg_tree_we = 0;
 
-    // Test 1: Bad-CRC commit on Bank 1 must leave Bank 1 unarmed and reject swap
+    // Test 2: Bad-CRC commit on Bank 1 must leave Bank 1 unarmed and reject swap
     dut->cfg_bank_sel    = 1;
     dut->cfg_bank_crc    = risk.bank_crc[1] ^ 0xBEEF;
     dut->cfg_bank_commit = 1;
@@ -250,7 +269,6 @@ int main(int argc, char** argv) {
             dut->liq_signed_in  = 0;
         }
 
-        // Align Ping-Pong SRAM swap & 1-cycle autonomous rollback with Stage 3a (2 cycles after ingress)
         dut->cfg_bank_swap   = (c >= 2 && (c - 2) < N && vecs[c - 2].bank_swap) ? 1 : 0;
         dut->hw_rollback_req = (c >= 2 && (c - 2) < N && vecs[c - 2].hw_rollback) ? 1 : 0;
 
@@ -312,6 +330,7 @@ int main(int argc, char** argv) {
     std::cout << "==========================================================\n";
     std::cout << "  Ticks Verified     : " << out_idx << " / " << N << "\n";
     std::cout << "  Bit Mismatches     : " << mismatches << "\n";
+    std::cout << "  SHADOW_TAP Lockout : PASS (tx_laser_en=0, live egress gated)\n";
     std::cout << "  Bad-CRC Swap Guard : PASS (unarmed swap rejected)\n";
     std::cout << "  Ping-Pong Swap     : Tick 400 (0 dropped ticks)\n";
     std::cout << "  1-Cycle Rollback   : Tick 750 (" << rollbacks << " rollback event, 0 dropped ticks)\n";

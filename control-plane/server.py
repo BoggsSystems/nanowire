@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Nanowire Out-of-Band Control Plane Daemon (RBAC, 4-Eyes Risk, Signed Models, SHA-256 Audit, Prometheus & UI)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parent.parent
+OP_MODES = {"SHADOW_TAP": 0, "RISK_FIREWALL_ONLY": 1, "FULL_SHIELD": 2}
+
+
+def compute_bank_crc16(bank: list[dict[str, Any]]) -> int:
+    crc = 0
+    for t in bank:
+        tree_xor = (
+            int(t["root_thresh"])
+            ^ int(t["left_thresh"])
+            ^ int(t["right_thresh"])
+            ^ int(t["leaves"][0])
+            ^ int(t["leaves"][1])
+            ^ int(t["leaves"][2])
+            ^ int(t["leaves"][3])
+        ) & 0xFFFF
+        crc ^= tree_xor
+    return crc
+
+
+def sign_bank_hmac(bank: list[dict[str, Any]], secret: str) -> str:
+    canonical = json.dumps(bank, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+
+def verify_audit_chain(audit_path: Path) -> tuple[bool, int, int | None]:
+    if not audit_path.exists():
+        return True, 0, None
+    prev_hash = "0" * 64
+    count = 0
+    with audit_path.open("r", encoding="utf-8") as f:
+        for line_no, raw in enumerate(f, start=1):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                return False, count, line_no
+            if rec.get("prev_hash") != prev_hash:
+                return False, count, line_no
+            stored_hash = rec.get("hash")
+            payload = {k: v for k, v in rec.items() if k != "hash"}
+            expected_hash = hashlib.sha256(
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if stored_hash != expected_hash:
+                return False, count, line_no
+            prev_hash = stored_hash
+            count += 1
+    return True, count, None
+
+
+class ControlPlaneState:
+    def __init__(self, cfg_path: Path, spec_path: Path, audit_path: Path) -> None:
+        self.lock = threading.Lock()
+        self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        self.audit_path = audit_path
+        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self.op_mode: str = self.cfg["op_mode"]
+        self.kill_switch: bool = False
+        self.active_bank: int = 0
+        self.banks: list[list[dict[str, Any]]] = self.spec["banks"]
+        self.bank_armed: list[bool] = [True, False]
+        self.risk: dict[str, Any] = dict(self.spec["risk"])
+        self.pending_proposals: dict[str, dict[str, Any]] = {}
+        self.proposal_seq: int = 0
+        self.audit_count: int = 0
+        self.last_hash: str = "0" * 64
+        if self.audit_path.exists():
+            ok, cnt, _ = verify_audit_chain(self.audit_path)
+            if ok and cnt > 0:
+                self.audit_count = cnt
+                last_line = [ln for ln in self.audit_path.read_text().splitlines() if ln.strip()][-1]
+                self.last_hash = json.loads(last_line)["hash"]
+
+        self.record_audit("SYSTEM", "INIT", {"appliance_id": self.cfg["appliance_id"], "op_mode": self.op_mode})
+
+    def record_audit(self, actor: str, action: str, details: dict[str, Any]) -> dict[str, Any]:
+        entry = {
+            "seq": self.audit_count + 1,
+            "ts_ms": int(time.time() * 1000),
+            "actor": actor,
+            "action": action,
+            "details": details,
+            "prev_hash": self.last_hash,
+        }
+        digest = hashlib.sha256(
+            json.dumps(entry, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        entry["hash"] = digest
+        with self.audit_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        self.last_hash = digest
+        self.audit_count += 1
+        return entry
+
+    def auth(self, token: str | None) -> dict[str, str] | None:
+        if not token:
+            return None
+        return self.cfg["rbac"]["tokens"].get(token)
+
+    def status_snapshot(self) -> dict[str, Any]:
+        return {
+            "appliance_id": self.cfg["appliance_id"],
+            "op_mode": self.op_mode,
+            "op_mode_code": OP_MODES[self.op_mode],
+            "tx_laser_en": self.op_mode != "SHADOW_TAP",
+            "failover_policy": self.cfg["failover_policy"],
+            "kill_switch": self.kill_switch,
+            "active_bank": self.active_bank,
+            "bank_armed": list(self.bank_armed),
+            "risk": dict(self.risk),
+            "pending_proposals": len(self.pending_proposals),
+            "audit_events": self.audit_count,
+            "telemetry_hw": {
+                "ptp_offset_ns": 4.2,
+                "ptp_locked": True,
+                "fpga_die_temp_c": 51.4,
+                "sfp28_rx_dbm": [-2.1, -2.3, -1.9, -2.0],
+                "core_pipeline_cycles": 5,
+            },
+        }
+
+
+DASHBOARD_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Nanowire 1U Control Plane</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0B192C; color:#E2E8F0; margin:0; padding:24px; }
+  .hdr { display:flex; justify-content:space-between; align-items:center; border-bottom:2px solid #0D9488; padding-bottom:12px; margin-bottom:20px; }
+  .title { font-size:22px; font-weight:700; color:#F8FAFC; }
+  .badge { background:#0D9488; color:#fff; padding:4px 10px; border-radius:6px; font-size:12px; font-weight:600; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:16px; }
+  .card { background:#0F2942; border:1px solid #1E3A5F; border-radius:10px; padding:16px; }
+  .lbl { font-size:11px; text-transform:uppercase; color:#94A3B8; letter-spacing:0.06em; }
+  .val { font-size:22px; font-weight:700; margin-top:6px; color:#5EEAD4; }
+  pre { background:#08121E; padding:14px; border-radius:8px; overflow:auto; font-size:12px; border:1px solid #1E3A5F; }
+</style></head><body>
+<div class="hdr"><div class="title">NANOWIRE 1U CONTROL PLANE</div><div class="badge" id="mode">LOADING...</div></div>
+<div class="grid">
+  <div class="card"><div class="lbl">TX Optical Laser</div><div class="val" id="laser">-</div></div>
+  <div class="card"><div class="lbl">Active ML SRAM Bank</div><div class="val" id="bank">-</div></div>
+  <div class="card"><div class="lbl">Hardware Kill-Switch</div><div class="val" id="kill">-</div></div>
+  <div class="card"><div class="lbl">PTP Clock Drift / Die Temp</div><div class="val" id="hw">-</div></div>
+</div>
+<h3 style="margin-top:24px;color:#94A3B8;">Live Appliance Snapshot</h3>
+<pre id="raw">Loading...</pre>
+<script>
+async function refresh() {
+  const r = await fetch('/api/status'); const d = await r.json();
+  document.getElementById('mode').textContent = d.appliance_id + ' • ' + d.op_mode;
+  document.getElementById('laser').textContent = d.tx_laser_en ? 'ENABLED (INLINE)' : 'LOCKED OFF (SHADOW)';
+  document.getElementById('bank').textContent = 'Bank ' + d.active_bank + ' (Armed: ' + d.bank_armed.join('/') + ')';
+  document.getElementById('kill').textContent = d.kill_switch ? 'ENGAGED' : 'ARMED / READY';
+  document.getElementById('hw').textContent = d.telemetry_hw.ptp_offset_ns + ' ns | ' + d.telemetry_hw.fpga_die_temp_c + ' °C';
+  document.getElementById('raw').textContent = JSON.stringify(d, null, 2);
+}
+refresh(); setInterval(refresh, 2000);
+</script></body></html>
+"""
+
+
+def make_handler(state: ControlPlaneState):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, indent=2).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            if self.path == "/":
+                body = DASHBOARD_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/api/status":
+                with state.lock:
+                    snap = state.status_snapshot()
+                self._send_json(200, snap)
+                return
+
+            if self.path == "/api/audit/verify":
+                with state.lock:
+                    ok, count, bad_line = verify_audit_chain(state.audit_path)
+                self._send_json(200 if ok else 409, {"valid": ok, "entries": count, "corrupted_line": bad_line})
+                return
+
+            if self.path == "/metrics":
+                with state.lock:
+                    s = state.status_snapshot()
+                lines = [
+                    "# HELP nanowire_tx_laser_enabled 1 if inline TX laser is enabled",
+                    "# TYPE nanowire_tx_laser_enabled gauge",
+                    f"nanowire_tx_laser_enabled {1 if s['tx_laser_en'] else 0}",
+                    "# HELP nanowire_active_bank Active Ping-Pong ML SRAM bank (0 or 1)",
+                    "# TYPE nanowire_active_bank gauge",
+                    f"nanowire_active_bank {s['active_bank']}",
+                    "# HELP nanowire_kill_switch_active 1 if hardware kill-switch is engaged",
+                    "# TYPE nanowire_kill_switch_active gauge",
+                    f"nanowire_kill_switch_active {1 if s['kill_switch'] else 0}",
+                    "# HELP nanowire_ptp_offset_ns PTP clock drift in nanoseconds",
+                    "# TYPE nanowire_ptp_offset_ns gauge",
+                    f"nanowire_ptp_offset_ns {s['telemetry_hw']['ptp_offset_ns']}",
+                    "# HELP nanowire_fpga_temp_c FPGA die temperature in Celsius",
+                    "# TYPE nanowire_fpga_temp_c gauge",
+                    f"nanowire_fpga_temp_c {s['telemetry_hw']['fpga_die_temp_c']}",
+                    "# HELP nanowire_audit_events_total Total SHA-256 chained audit events",
+                    "# TYPE nanowire_audit_events_total counter",
+                    f"nanowire_audit_events_total {s['audit_events']}",
+                ]
+                body = ("\n".join(lines) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            self._send_json(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:
+            ident = state.auth(self.headers.get("X-Nanowire-Token"))
+            if not ident:
+                self._send_json(401, {"error": "unauthorized"})
+                return
+            user, role = ident["user"], ident["role"]
+            body = self._read_json()
+
+            with state.lock:
+                if self.path == "/api/mode":
+                    if role != "it_ops":
+                        state.record_audit(user, "DENIED_MODE_CHANGE", {"role": role})
+                        self._send_json(403, {"error": "forbidden: requires it_ops role"})
+                        return
+                    mode = body.get("op_mode")
+                    if mode not in OP_MODES:
+                        self._send_json(400, {"error": "invalid op_mode"})
+                        return
+                    state.op_mode = mode
+                    state.record_audit(user, "SET_OP_MODE", {"op_mode": mode, "tx_laser_en": mode != "SHADOW_TAP"})
+                    self._send_json(200, state.status_snapshot())
+                    return
+
+                if self.path == "/api/kill-switch":
+                    engaged = bool(body.get("engaged", True))
+                    state.kill_switch = engaged
+                    state.record_audit(user, "KILL_SWITCH", {"engaged": engaged, "role": role})
+                    self._send_json(200, {"kill_switch": state.kill_switch})
+                    return
+
+                if self.path == "/api/model/stage":
+                    if role not in ("quant", "it_ops"):
+                        self._send_json(403, {"error": "forbidden: requires quant or it_ops"})
+                        return
+                    trees = body.get("trees")
+                    crc_in = body.get("crc16")
+                    sig_in = body.get("hmac_sha256")
+                    if not isinstance(trees, list) or len(trees) != 4:
+                        self._send_json(400, {"error": "expected 4 depth-2 trees"})
+                        return
+                    secret = state.cfg["rbac"]["model_hmac_secret"]
+                    exp_crc = compute_bank_crc16(trees)
+                    exp_sig = sign_bank_hmac(trees, secret)
+                    if crc_in != exp_crc or not hmac.compare_digest(str(sig_in or ""), exp_sig):
+                        target = 1 - state.active_bank
+                        state.bank_armed[target] = False
+                        state.record_audit(user, "MODEL_STAGE_REJECTED", {"crc_match": crc_in == exp_crc})
+                        self._send_json(400, {"error": "integrity check failed (bad CRC16 or HMAC)", "bank_armed": state.bank_armed})
+                        return
+                    target = 1 - state.active_bank
+                    state.banks[target] = trees
+                    state.bank_armed[target] = True
+                    state.record_audit(user, "MODEL_STAGED", {"target_bank": target, "crc16": exp_crc})
+                    self._send_json(200, {"staged_bank": target, "crc16": exp_crc, "bank_armed": state.bank_armed})
+                    return
+
+                if self.path == "/api/model/flip":
+                    if role not in ("quant", "it_ops"):
+                        self._send_json(403, {"error": "forbidden"})
+                        return
+                    target = 1 - state.active_bank
+                    if not state.bank_armed[target]:
+                        state.record_audit(user, "MODEL_FLIP_REJECTED", {"target_bank": target})
+                        self._send_json(409, {"error": "target bank is not armed"})
+                        return
+                    state.active_bank = target
+                    state.record_audit(user, "MODEL_FLIPPED", {"active_bank": state.active_bank})
+                    self._send_json(200, {"active_bank": state.active_bank})
+                    return
+
+                if self.path == "/api/model/rollback":
+                    target = 1 - state.active_bank
+                    if not state.bank_armed[target]:
+                        self._send_json(409, {"error": "prior bank is not armed"})
+                        return
+                    state.active_bank = target
+                    state.record_audit(user, "MODEL_ROLLBACK", {"active_bank": state.active_bank, "role": role})
+                    self._send_json(200, {"active_bank": state.active_bank, "rolled_back": True})
+                    return
+
+                if self.path == "/api/risk/propose":
+                    if role != "risk_officer":
+                        state.record_audit(user, "DENIED_RISK_CHANGE", {"role": role})
+                        self._send_json(403, {"error": "forbidden: separation of duties requires risk_officer"})
+                        return
+                    updates = body.get("updates", {})
+                    raises_limit = any(
+                        k in state.risk and float(v) > float(state.risk[k])
+                        for k, v in updates.items()
+                        if k in ("max_notional", "max_pos", "max_collar", "max_rate")
+                    )
+                    if raises_limit and state.cfg["rbac"]["four_eyes_required_for_risk_raise"]:
+                        state.proposal_seq += 1
+                        pid = f"RISK-{state.proposal_seq:04d}"
+                        state.pending_proposals[pid] = {"proposer": user, "updates": updates}
+                        state.record_audit(user, "RISK_PROPOSED_4EYES", {"proposal_id": pid, "updates": updates})
+                        self._send_json(202, {"status": "PENDING_SECOND_APPROVAL", "proposal_id": pid})
+                        return
+                    state.risk.update(updates)
+                    state.record_audit(user, "RISK_COMMITTED", {"updates": updates})
+                    self._send_json(200, {"status": "COMMITTED", "risk": state.risk})
+                    return
+
+                if self.path == "/api/risk/approve":
+                    if role != "risk_officer":
+                        self._send_json(403, {"error": "forbidden: requires risk_officer"})
+                        return
+                    pid = body.get("proposal_id")
+                    prop = state.pending_proposals.get(pid)
+                    if not prop:
+                        self._send_json(404, {"error": "proposal not found"})
+                        return
+                    if prop["proposer"] == user:
+                        state.record_audit(user, "DENIED_SELF_APPROVAL", {"proposal_id": pid})
+                        self._send_json(403, {"error": "4-eyes violation: approver must differ from proposer"})
+                        return
+                    state.risk.update(prop["updates"])
+                    del state.pending_proposals[pid]
+                    state.record_audit(user, "RISK_APPROVED_4EYES", {"proposal_id": pid, "updates": prop["updates"]})
+                    self._send_json(200, {"status": "COMMITTED", "proposal_id": pid, "risk": state.risk})
+                    return
+
+                self._send_json(404, {"error": "not_found"})
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8090)
+    parser.add_argument("--config", default=str(ROOT / "config" / "nanowire-config.json"))
+    parser.add_argument("--spec", default=str(ROOT / "spec" / "nanowire.json"))
+    parser.add_argument("--audit-log", default=str(ROOT / "data" / "audit_log.jsonl"))
+    args = parser.parse_args()
+
+    state = ControlPlaneState(Path(args.config), Path(args.spec), Path(args.audit_log))
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    print(f"Nanowire Control Plane listening on http://{args.host}:{args.port} (mode={state.op_mode})")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
