@@ -8,7 +8,19 @@ RTL_SRCS = \
 	rtl/risk_gate.sv \
 	rtl/nanowire_top.sv
 
-.PHONY: quant sim tracker rust control-test all clean
+APPLIANCE_SRCS = \
+	rtl/nanowire_pkg.sv \
+	rtl/lob_top.sv \
+	rtl/feature_engine.sv \
+	rtl/gbdt_inference.sv \
+	rtl/risk_gate.sv \
+	rtl/order_tracker.sv \
+	rtl/axi_lite_csr.sv \
+	rtl/wire_parser.sv \
+	rtl/cancel_emitter.sv \
+	rtl/nanowire_appliance_top.sv
+
+.PHONY: quant sim tracker appliance cosim rust control-test all clean
 
 quant:
 	python3 quant/train_gbdt.py
@@ -31,7 +43,14 @@ rust:
 control-test:
 	python3 control-plane/test_control_plane.py
 
-all: quant sim rust control-test
+appliance:
+	verilator $(VERILATOR_FLAGS) --Mdir obj_dir_appliance $(APPLIANCE_SRCS) sim/tb_appliance.cpp --top-module nanowire_appliance_top
+	./obj_dir_appliance/Vnanowire_appliance_top
+
+cosim: appliance
+	python3 control-plane/test_cosim.py
+
+all: quant sim appliance cosim rust control-test
 
 clean:
-	rm -rf obj_dir obj_dir_tracker engine-rs/target sim/vectors.csv sim/banks.csv *.vcd
+	rm -rf obj_dir obj_dir_tracker obj_dir_appliance engine-rs/target sim/vectors.csv sim/banks.csv *.vcd

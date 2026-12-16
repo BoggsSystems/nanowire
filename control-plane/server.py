@@ -68,12 +68,13 @@ def verify_audit_chain(audit_path: Path) -> tuple[bool, int, int | None]:
 
 
 class ControlPlaneState:
-    def __init__(self, cfg_path: Path, spec_path: Path, audit_path: Path) -> None:
+    def __init__(self, cfg_path: Path, spec_path: Path, audit_path: Path, rtl_bridge: Any | None = None) -> None:
         self.lock = threading.Lock()
         self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.spec = json.loads(spec_path.read_text(encoding="utf-8"))
         self.audit_path = audit_path
         self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+        self.rtl_bridge = rtl_bridge
 
         self.op_mode: str = self.cfg["op_mode"]
         self.kill_switch: bool = False
@@ -92,7 +93,12 @@ class ControlPlaneState:
                 last_line = [ln for ln in self.audit_path.read_text().splitlines() if ln.strip()][-1]
                 self.last_hash = json.loads(last_line)["hash"]
 
-        self.record_audit("SYSTEM", "INIT", {"appliance_id": self.cfg["appliance_id"], "op_mode": self.op_mode})
+        if self.rtl_bridge is not None:
+            self.rtl_bridge.set_ctrl(OP_MODES[self.op_mode], self.kill_switch)
+            self.rtl_bridge.apply_risk(self.risk)
+            self.rtl_bridge.stage_bank(0, self.banks[0], compute_bank_crc16(self.banks[0]))
+
+        self.record_audit("SYSTEM", "INIT", {"appliance_id": self.cfg["appliance_id"], "op_mode": self.op_mode, "rtl_attached": self.rtl_bridge is not None})
 
     def record_audit(self, actor: str, action: str, details: dict[str, Any]) -> dict[str, Any]:
         entry = {
@@ -119,24 +125,36 @@ class ControlPlaneState:
         return self.cfg["rbac"]["tokens"].get(token)
 
     def status_snapshot(self) -> dict[str, Any]:
+        hw: dict[str, Any] | None = None
+        if self.rtl_bridge is not None:
+            hw = self.rtl_bridge.read_telemetry()
         return {
             "appliance_id": self.cfg["appliance_id"],
             "op_mode": self.op_mode,
             "op_mode_code": OP_MODES[self.op_mode],
-            "tx_laser_en": self.op_mode != "SHADOW_TAP",
+            "tx_laser_en": hw["tx_laser_en"] if hw else (self.op_mode != "SHADOW_TAP"),
             "failover_policy": self.cfg["failover_policy"],
             "kill_switch": self.kill_switch,
-            "active_bank": self.active_bank,
+            "active_bank": hw["active_bank"] if hw else self.active_bank,
             "bank_armed": list(self.bank_armed),
             "risk": dict(self.risk),
             "pending_proposals": len(self.pending_proposals),
             "audit_events": self.audit_count,
             "telemetry_hw": {
                 "ptp_offset_ns": 4.2,
-                "ptp_locked": True,
+                "ptp_locked": hw["ptp_locked"] if hw else True,
                 "fpga_die_temp_c": 51.4,
                 "sfp28_rx_dbm": [-2.1, -2.3, -1.9, -2.0],
                 "core_pipeline_cycles": 5,
+                "rtl_attached": hw is not None,
+                "effective_op_mode": hw["effective_op_mode"] if hw else OP_MODES[self.op_mode],
+                "bypass_relay_en": hw["bypass_relay_en"] if hw else False,
+                "watchdog_expired": hw["watchdog_expired"] if hw else False,
+                "hw_ticks": hw["hw_ticks"] if hw else 0,
+                "hw_cancels": hw["hw_cancels"] if hw else 0,
+                "shadow_cancels": hw["shadow_cancels"] if hw else 0,
+                "races_absorbed": hw["races_absorbed"] if hw else 0,
+                "last_ptp_ts_ns": hw["last_ptp_ts_ns"] if hw else 0,
             },
         }
 
@@ -241,6 +259,15 @@ def make_handler(state: ControlPlaneState):
                     "# HELP nanowire_audit_events_total Total SHA-256 chained audit events",
                     "# TYPE nanowire_audit_events_total counter",
                     f"nanowire_audit_events_total {s['audit_events']}",
+                    "# HELP nanowire_hw_cancels_total Hardware wire cancels emitted",
+                    "# TYPE nanowire_hw_cancels_total counter",
+                    f"nanowire_hw_cancels_total {s['telemetry_hw']['hw_cancels']}",
+                    "# HELP nanowire_races_absorbed_total Photo-finish fill-vs-cancel races absorbed",
+                    "# TYPE nanowire_races_absorbed_total counter",
+                    f"nanowire_races_absorbed_total {s['telemetry_hw']['races_absorbed']}",
+                    "# HELP nanowire_bypass_relay_enabled 1 if optical bypass relay is active",
+                    "# TYPE nanowire_bypass_relay_enabled gauge",
+                    f"nanowire_bypass_relay_enabled {1 if s['telemetry_hw']['bypass_relay_en'] else 0}",
                 ]
                 body = ("\n".join(lines) + "\n").encode("utf-8")
                 self.send_response(200)
@@ -271,6 +298,8 @@ def make_handler(state: ControlPlaneState):
                         self._send_json(400, {"error": "invalid op_mode"})
                         return
                     state.op_mode = mode
+                    if state.rtl_bridge is not None:
+                        state.rtl_bridge.set_ctrl(OP_MODES[state.op_mode], state.kill_switch)
                     state.record_audit(user, "SET_OP_MODE", {"op_mode": mode, "tx_laser_en": mode != "SHADOW_TAP"})
                     self._send_json(200, state.status_snapshot())
                     return
@@ -278,6 +307,8 @@ def make_handler(state: ControlPlaneState):
                 if self.path == "/api/kill-switch":
                     engaged = bool(body.get("engaged", True))
                     state.kill_switch = engaged
+                    if state.rtl_bridge is not None:
+                        state.rtl_bridge.set_ctrl(OP_MODES[state.op_mode], state.kill_switch)
                     state.record_audit(user, "KILL_SWITCH", {"engaged": engaged, "role": role})
                     self._send_json(200, {"kill_switch": state.kill_switch})
                     return
@@ -304,6 +335,8 @@ def make_handler(state: ControlPlaneState):
                     target = 1 - state.active_bank
                     state.banks[target] = trees
                     state.bank_armed[target] = True
+                    if state.rtl_bridge is not None:
+                        state.rtl_bridge.stage_bank(target, trees, exp_crc)
                     state.record_audit(user, "MODEL_STAGED", {"target_bank": target, "crc16": exp_crc})
                     self._send_json(200, {"staged_bank": target, "crc16": exp_crc, "bank_armed": state.bank_armed})
                     return
@@ -318,6 +351,8 @@ def make_handler(state: ControlPlaneState):
                         self._send_json(409, {"error": "target bank is not armed"})
                         return
                     state.active_bank = target
+                    if state.rtl_bridge is not None:
+                        state.rtl_bridge.flip_bank(target)
                     state.record_audit(user, "MODEL_FLIPPED", {"active_bank": state.active_bank})
                     self._send_json(200, {"active_bank": state.active_bank})
                     return
@@ -328,6 +363,8 @@ def make_handler(state: ControlPlaneState):
                         self._send_json(409, {"error": "prior bank is not armed"})
                         return
                     state.active_bank = target
+                    if state.rtl_bridge is not None:
+                        state.rtl_bridge.rollback_bank()
                     state.record_audit(user, "MODEL_ROLLBACK", {"active_bank": state.active_bank, "role": role})
                     self._send_json(200, {"active_bank": state.active_bank, "rolled_back": True})
                     return
@@ -351,6 +388,8 @@ def make_handler(state: ControlPlaneState):
                         self._send_json(202, {"status": "PENDING_SECOND_APPROVAL", "proposal_id": pid})
                         return
                     state.risk.update(updates)
+                    if state.rtl_bridge is not None:
+                        state.rtl_bridge.apply_risk(state.risk)
                     state.record_audit(user, "RISK_COMMITTED", {"updates": updates})
                     self._send_json(200, {"status": "COMMITTED", "risk": state.risk})
                     return
@@ -370,6 +409,8 @@ def make_handler(state: ControlPlaneState):
                         return
                     state.risk.update(prop["updates"])
                     del state.pending_proposals[pid]
+                    if state.rtl_bridge is not None:
+                        state.rtl_bridge.apply_risk(state.risk)
                     state.record_audit(user, "RISK_APPROVED_4EYES", {"proposal_id": pid, "updates": prop["updates"]})
                     self._send_json(200, {"status": "COMMITTED", "proposal_id": pid, "risk": state.risk})
                     return
@@ -386,9 +427,16 @@ def main() -> None:
     parser.add_argument("--config", default=str(ROOT / "config" / "nanowire-config.json"))
     parser.add_argument("--spec", default=str(ROOT / "spec" / "nanowire.json"))
     parser.add_argument("--audit-log", default=str(ROOT / "data" / "audit_log.jsonl"))
+    parser.add_argument("--rtl-bridge", default=None, help="Optional host:port for live Verilator RTL bridge")
     args = parser.parse_args()
 
-    state = ControlPlaneState(Path(args.config), Path(args.spec), Path(args.audit_log))
+    bridge = None
+    if args.rtl_bridge:
+        from rtl_bridge import RtlAxiBridge
+        h, p = args.rtl_bridge.split(":")
+        bridge = RtlAxiBridge(h, int(p))
+
+    state = ControlPlaneState(Path(args.config), Path(args.spec), Path(args.audit_log), rtl_bridge=bridge)
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     print(f"Nanowire Control Plane listening on http://{args.host}:{args.port} (mode={state.op_mode})")
     srv.serve_forever()

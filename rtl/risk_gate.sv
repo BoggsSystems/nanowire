@@ -1,6 +1,8 @@
 module risk_gate
     import nanowire_pkg::*;
-(
+#(
+    parameter bit USE_EXT_POS = 1'b0
+) (
     input  logic               clk,
     input  logic               rst_n,
 
@@ -25,6 +27,7 @@ module risk_gate
     input  logic [1:0]         s3_sim_fill,
     input  logic               s3_bank_epoch,
     input  logic               s3_rollback_event,
+    input  logic signed [15:0] ext_pos_in = 16'sd0,
 
     // Stage 4 TX Egress (Two-Sided Market Making)
     output logic               tx_valid,
@@ -45,6 +48,7 @@ module risk_gate
 );
 
     logic signed [15:0] cur_pos;
+    logic signed [15:0] eff_pos_w;
     logic [15:0]        rate_shift_reg;
 
     logic signed [15:0] inv_skew_w;
@@ -65,7 +69,8 @@ module risk_gate
     logic signed [15:0] next_pos_w;
 
     always_comb begin
-        inv_skew_w  = 16'(32'(cur_pos) >>> cfg_skew_shift);
+        eff_pos_w   = USE_EXT_POS ? ext_pos_in : cur_pos;
+        inv_skew_w  = 16'(32'(eff_pos_w) >>> cfg_skew_shift);
         q_bid_raw_w = clamp_s16(32'(s3_bid_px) - 32'(inv_skew_w));
         q_ask_w     = clamp_s16(32'(s3_ask_px) - 32'(inv_skew_w));
         q_bid_w     = (q_bid_raw_w >= q_ask_w) ? clamp_s16(32'(q_ask_w) - 32'sd1) : q_bid_raw_w;
@@ -75,8 +80,8 @@ module risk_gate
 
         bid_notional_w      = 32'(q_bid_w) * 32'(s3_order_qty);
         ask_notional_w      = 32'(q_ask_w) * 32'(s3_order_qty);
-        bid_pos_exceed_w    = (abs_s32(32'(cur_pos) + 32'(s3_order_qty)) > 32'(cfg_max_pos));
-        ask_pos_exceed_w    = (abs_s32(32'(cur_pos) - 32'(s3_order_qty)) > 32'(cfg_max_pos));
+        bid_pos_exceed_w    = (abs_s32(32'(eff_pos_w) + 32'(s3_order_qty)) > 32'(cfg_max_pos));
+        ask_pos_exceed_w    = (abs_s32(32'(eff_pos_w) - 32'(s3_order_qty)) > 32'(cfg_max_pos));
         bid_collar_exceed_w = (abs_s32(32'(q_bid_w) - 32'(s3_mid_px)) > 32'(cfg_max_collar));
         ask_collar_exceed_w = (abs_s32(32'(q_ask_w) - 32'(s3_mid_px)) > 32'(cfg_max_collar));
 
@@ -158,7 +163,7 @@ module risk_gate
             cancel_bid        <= live_cxl_bid_w;
             cancel_ask        <= live_cxl_ask_w;
             risk_reject_mask  <= mask_w;
-            cur_pos_out       <= next_pos_w;
+            cur_pos_out       <= USE_EXT_POS ? eff_pos_w : next_pos_w;
             tx_bank_epoch     <= s3_bank_epoch;
             tx_rollback_event <= s3_rollback_event;
             tx_laser_en       <= laser_en_w;

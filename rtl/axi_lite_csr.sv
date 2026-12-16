@@ -1,0 +1,421 @@
+module axi_lite_csr
+    import nanowire_pkg::*;
+(
+    // AXI4-Lite Management Clock Domain
+    input  logic               s_axi_aclk,
+    input  logic               s_axi_aresetn,
+
+    input  logic [11:0]        s_axi_awaddr,
+    input  logic               s_axi_awvalid,
+    output logic               s_axi_awready,
+    input  logic [31:0]        s_axi_wdata,
+    input  logic [3:0]         s_axi_wstrb,
+    input  logic               s_axi_wvalid,
+    output logic               s_axi_wready,
+    output logic [1:0]         s_axi_bresp,
+    output logic               s_axi_bvalid,
+    input  logic               s_axi_bready,
+
+    input  logic [11:0]        s_axi_araddr,
+    input  logic               s_axi_arvalid,
+    output logic               s_axi_arready,
+    output logic [31:0]        s_axi_rdata,
+    output logic [1:0]         s_axi_rresp,
+    output logic               s_axi_rvalid,
+    input  logic               s_axi_rready,
+
+    // Data-Plane Clock Domain
+    input  logic               clk,
+    input  logic               rst_n,
+
+    // Synchronized Control & Risk Config Outputs (clk domain)
+    output logic [1:0]         cfg_op_mode,
+    output logic               cfg_kill_switch,
+    output logic               cfg_fail_open_en,
+    output logic               cfg_watchdog_en,
+    output logic               watchdog_kick_pulse,
+    output logic [31:0]        cfg_wdog_limit,
+
+    output logic signed [31:0] cfg_max_notional,
+    output logic signed [15:0] cfg_max_pos,
+    output logic signed [15:0] cfg_max_collar,
+    output logic [4:0]         cfg_max_rate,
+    output logic [3:0]         cfg_skew_shift,
+    output logic signed [15:0] cfg_toxic_sell_thresh,
+    output logic signed [15:0] cfg_toxic_buy_thresh,
+
+    // Synchronized GBDT Twin-Bank Config & Commands (clk domain)
+    output logic               cfg_tree_we,
+    output logic               cfg_bank_sel,
+    output logic [1:0]         cfg_tree_idx,
+    output gbdt_tree_t         cfg_tree_data,
+    output logic               cfg_bank_commit,
+    output logic [15:0]        cfg_bank_crc,
+    output logic               cfg_bank_swap,
+    output logic               hw_rollback_req,
+
+    // Live Hardware Status & Telemetry Inputs (clk domain)
+    input  logic               st_tx_laser_en,
+    input  logic               st_bypass_relay_en,
+    input  logic               st_active_bank,
+    input  logic               st_ptp_locked,
+    input  logic               st_watchdog_expired,
+    input  logic               st_swap_rejected,
+    input  logic [1:0]         st_effective_op_mode,
+    input  logic [31:0]        cnt_ticks,
+    input  logic [31:0]        cnt_hw_cancels,
+    input  logic [31:0]        cnt_shadow_cancels,
+    input  logic [31:0]        cnt_races_absorbed,
+    input  logic [63:0]        last_ptp_ts_ns
+);
+
+    // Unused byte-lane signals for 32-bit aligned CSRs
+    logic _unused_ok;
+    assign _unused_ok = &{1'b0, s_axi_awaddr[1:0], s_axi_araddr[1:0], s_axi_wstrb, wr_addr_w[1:0]};
+
+    // -------------------------------------------------------------------------
+    // AXI4-Lite Write & Read FSM (s_axi_aclk domain)
+    // -------------------------------------------------------------------------
+    logic        aw_latched, w_latched;
+    logic [11:0] aw_addr_r;
+    logic [31:0] w_data_r;
+
+    // CSR Storage (s_axi_aclk domain)
+    logic [1:0]         r_op_mode;
+    logic               r_kill_switch;
+    logic               r_fail_open_en;
+    logic               r_watchdog_en;
+    logic [31:0]        r_wdog_limit;
+    logic signed [31:0] r_max_notional;
+    logic signed [15:0] r_max_pos;
+    logic signed [15:0] r_max_collar;
+    logic [4:0]         r_max_rate;
+    logic [3:0]         r_skew_shift;
+    logic signed [15:0] r_toxic_sell_thresh;
+    logic signed [15:0] r_toxic_buy_thresh;
+
+    logic               r_bank_sel;
+    logic [15:0]        r_bank_crc;
+    logic [1:0]         r_tree_idx;
+    logic [2:0]         r_root_feat, r_left_feat, r_right_feat;
+    logic signed [15:0] r_root_thresh, r_left_thresh, r_right_thresh;
+    logic signed [15:0] r_leaf0, r_leaf1, r_leaf2, r_leaf3;
+
+    // Toggle-CDC sources (s_axi_aclk domain)
+    logic tog_wdog_kick;
+    logic tog_bank_commit;
+    logic tog_bank_swap;
+    logic tog_hw_rollback;
+    logic tog_tree_we;
+
+    // 2-FF Readback Sync (clk -> s_axi_aclk)
+    logic [7:0]  st_vec_m1, st_vec_m2;
+    logic [31:0] cnt_ticks_m1, cnt_ticks_m2;
+    logic [31:0] cnt_hw_cxl_m1, cnt_hw_cxl_m2;
+    logic [31:0] cnt_sh_cxl_m1, cnt_sh_cxl_m2;
+    logic [31:0] cnt_races_m1, cnt_races_m2;
+    logic [63:0] ptp_ts_m1, ptp_ts_m2;
+
+    always_ff @(posedge s_axi_aclk) begin
+        if (!s_axi_aresetn) begin
+            st_vec_m1     <= 8'd0; st_vec_m2     <= 8'd0;
+            cnt_ticks_m1  <= 32'd0; cnt_ticks_m2  <= 32'd0;
+            cnt_hw_cxl_m1 <= 32'd0; cnt_hw_cxl_m2 <= 32'd0;
+            cnt_sh_cxl_m1 <= 32'd0; cnt_sh_cxl_m2 <= 32'd0;
+            cnt_races_m1  <= 32'd0; cnt_races_m2  <= 32'd0;
+            ptp_ts_m1     <= 64'd0; ptp_ts_m2     <= 64'd0;
+        end else begin
+            st_vec_m1     <= {st_effective_op_mode, st_swap_rejected, st_watchdog_expired,
+                              st_ptp_locked, st_active_bank, st_bypass_relay_en, st_tx_laser_en};
+            st_vec_m2     <= st_vec_m1;
+            cnt_ticks_m1  <= cnt_ticks;          cnt_ticks_m2  <= cnt_ticks_m1;
+            cnt_hw_cxl_m1 <= cnt_hw_cancels;     cnt_hw_cxl_m2 <= cnt_hw_cxl_m1;
+            cnt_sh_cxl_m1 <= cnt_shadow_cancels; cnt_sh_cxl_m2 <= cnt_sh_cxl_m1;
+            cnt_races_m1  <= cnt_races_absorbed; cnt_races_m2  <= cnt_races_m1;
+            ptp_ts_m1     <= last_ptp_ts_ns;     ptp_ts_m2     <= ptp_ts_m1;
+        end
+    end
+
+    assign s_axi_awready = !aw_latched && !s_axi_bvalid;
+    assign s_axi_wready  = !w_latched && !s_axi_bvalid;
+    assign s_axi_bresp   = 2'b00;
+    assign s_axi_arready = !s_axi_rvalid;
+    assign s_axi_rresp   = 2'b00;
+
+    wire wr_fire_w = (aw_latched || s_axi_awvalid) && (w_latched || s_axi_wvalid) && !s_axi_bvalid;
+    wire [11:0] wr_addr_w = aw_latched ? aw_addr_r : s_axi_awaddr;
+    wire [31:0] wr_data_w = w_latched  ? w_data_r  : s_axi_wdata;
+
+    always_ff @(posedge s_axi_aclk) begin
+        if (!s_axi_aresetn) begin
+            aw_latched          <= 1'b0;
+            w_latched           <= 1'b0;
+            aw_addr_r           <= 12'd0;
+            w_data_r            <= 32'd0;
+            s_axi_bvalid        <= 1'b0;
+            s_axi_rvalid        <= 1'b0;
+            s_axi_rdata         <= 32'd0;
+
+            r_op_mode           <= 2'd0; // SHADOW_TAP default
+            r_kill_switch       <= 1'b0;
+            r_fail_open_en      <= 1'b1;
+            r_watchdog_en       <= 1'b1;
+            r_wdog_limit        <= 32'd1000;
+            r_max_notional      <= 32'sd50000000;
+            r_max_pos           <= 16'sd50;
+            r_max_collar        <= 16'sd200;
+            r_max_rate          <= 5'd12;
+            r_skew_shift        <= 4'd2;
+            r_toxic_sell_thresh <= -16'sd80;
+            r_toxic_buy_thresh  <= 16'sd80;
+
+            r_bank_sel          <= 1'b0;
+            r_bank_crc          <= 16'd0;
+            r_tree_idx          <= 2'd0;
+            r_root_feat         <= 3'd0;
+            r_left_feat         <= 3'd0;
+            r_right_feat        <= 3'd0;
+            r_root_thresh       <= 16'sd0;
+            r_left_thresh       <= 16'sd0;
+            r_right_thresh      <= 16'sd0;
+            r_leaf0             <= 16'sd0;
+            r_leaf1             <= 16'sd0;
+            r_leaf2             <= 16'sd0;
+            r_leaf3             <= 16'sd0;
+
+            tog_wdog_kick       <= 1'b0;
+            tog_bank_commit     <= 1'b0;
+            tog_bank_swap       <= 1'b0;
+            tog_hw_rollback     <= 1'b0;
+            tog_tree_we         <= 1'b0;
+        end else begin
+            // Write channel latching
+            if (s_axi_awvalid && s_axi_awready && !wr_fire_w) begin
+                aw_latched <= 1'b1;
+                aw_addr_r  <= s_axi_awaddr;
+            end
+            if (s_axi_wvalid && s_axi_wready && !wr_fire_w) begin
+                w_latched <= 1'b1;
+                w_data_r  <= s_axi_wdata;
+            end
+            if (s_axi_bvalid && s_axi_bready) begin
+                s_axi_bvalid <= 1'b0;
+            end
+
+            if (wr_fire_w) begin
+                aw_latched   <= 1'b0;
+                w_latched    <= 1'b0;
+                s_axi_bvalid <= 1'b1;
+                case (wr_addr_w[11:2])
+                    10'h000: begin // 0x0000 REG_CTRL
+                        r_op_mode      <= wr_data_w[1:0];
+                        r_kill_switch  <= wr_data_w[2];
+                        r_fail_open_en <= wr_data_w[3];
+                        if (wr_data_w[4]) begin
+                            tog_wdog_kick <= ~tog_wdog_kick;
+                        end
+                        r_watchdog_en  <= wr_data_w[5];
+                    end
+                    10'h002: r_max_notional <= signed'(wr_data_w); // 0x0008
+                    10'h003: begin // 0x000C REG_MAX_POS_COLLAR
+                        r_max_pos    <= signed'(wr_data_w[15:0]);
+                        r_max_collar <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h004: begin // 0x0010 REG_RATE_SKEW
+                        r_max_rate   <= wr_data_w[4:0];
+                        r_skew_shift <= wr_data_w[11:8];
+                    end
+                    10'h005: begin // 0x0014 REG_TOXIC_THRESH
+                        r_toxic_sell_thresh <= signed'(wr_data_w[15:0]);
+                        r_toxic_buy_thresh  <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h006: r_wdog_limit <= wr_data_w; // 0x0018 REG_WDOG_LIMIT
+                    10'h008: begin // 0x0020 REG_BANK_CMD
+                        r_bank_sel <= wr_data_w[3];
+                        r_bank_crc <= wr_data_w[31:16];
+                        if (wr_data_w[0]) tog_bank_commit <= ~tog_bank_commit;
+                        if (wr_data_w[1]) tog_bank_swap   <= ~tog_bank_swap;
+                        if (wr_data_w[2]) tog_hw_rollback <= ~tog_hw_rollback;
+                    end
+                    10'h009: begin // 0x0024 REG_TREE_SEL
+                        r_bank_sel   <= wr_data_w[0];
+                        r_tree_idx   <= wr_data_w[2:1];
+                        r_root_feat  <= wr_data_w[5:3];
+                        r_left_feat  <= wr_data_w[8:6];
+                        r_right_feat <= wr_data_w[11:9];
+                    end
+                    10'h00A: begin // 0x0028 REG_TREE_THRESH0
+                        r_root_thresh <= signed'(wr_data_w[15:0]);
+                        r_left_thresh <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h00B: begin // 0x002C REG_TREE_THRESH1
+                        r_right_thresh <= signed'(wr_data_w[15:0]);
+                        r_leaf0        <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h00C: begin // 0x0030 REG_TREE_LEAVES1
+                        r_leaf1 <= signed'(wr_data_w[15:0]);
+                        r_leaf2 <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h00D: begin // 0x0034 REG_TREE_LEAF3_WE
+                        r_leaf3     <= signed'(wr_data_w[15:0]);
+                        tog_tree_we <= ~tog_tree_we;
+                    end
+                    default: ;
+                endcase
+            end
+
+            // Read channel
+            if (s_axi_rvalid && s_axi_rready) begin
+                s_axi_rvalid <= 1'b0;
+            end else if (s_axi_arvalid && s_axi_arready) begin
+                s_axi_rvalid <= 1'b1;
+                case (s_axi_araddr[11:2])
+                    10'h000: s_axi_rdata <= {26'd0, r_watchdog_en, 1'b0, r_fail_open_en, r_kill_switch, r_op_mode};
+                    10'h001: s_axi_rdata <= {24'd0, st_vec_m2};
+                    10'h002: s_axi_rdata <= unsigned'(r_max_notional);
+                    10'h003: s_axi_rdata <= {unsigned'(r_max_collar), unsigned'(r_max_pos)};
+                    10'h004: s_axi_rdata <= {20'd0, r_skew_shift, 3'd0, r_max_rate};
+                    10'h005: s_axi_rdata <= {unsigned'(r_toxic_buy_thresh), unsigned'(r_toxic_sell_thresh)};
+                    10'h006: s_axi_rdata <= r_wdog_limit;
+                    10'h009: s_axi_rdata <= {20'd0, r_right_feat, r_left_feat, r_root_feat, r_tree_idx, r_bank_sel};
+                    10'h040: s_axi_rdata <= cnt_ticks_m2;  // 0x0100
+                    10'h041: s_axi_rdata <= cnt_hw_cxl_m2; // 0x0104
+                    10'h042: s_axi_rdata <= cnt_sh_cxl_m2; // 0x0108
+                    10'h043: s_axi_rdata <= cnt_races_m2;  // 0x010C
+                    10'h044: s_axi_rdata <= ptp_ts_m2[31:0];  // 0x0110
+                    10'h045: s_axi_rdata <= ptp_ts_m2[63:32]; // 0x0114
+                    default: s_axi_rdata <= 32'h0;
+                endcase
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // 2-FF & Toggle-Handshake CDC into Data-Plane Clock (clk domain)
+    // -------------------------------------------------------------------------
+    logic [1:0]         op_mode_s1, op_mode_s2;
+    logic               kill_s1, kill_s2;
+    logic               fail_open_s1, fail_open_s2;
+    logic               wdog_en_s1, wdog_en_s2;
+    logic [31:0]        wdog_lim_s1, wdog_lim_s2;
+    logic signed [31:0] max_not_s1, max_not_s2;
+    logic signed [15:0] max_pos_s1, max_pos_s2;
+    logic signed [15:0] max_col_s1, max_col_s2;
+    logic [4:0]         max_rate_s1, max_rate_s2;
+    logic [3:0]         skew_s1, skew_s2;
+    logic signed [15:0] t_sell_s1, t_sell_s2;
+    logic signed [15:0] t_buy_s1, t_buy_s2;
+
+    logic               bank_sel_s1, bank_sel_s2;
+    logic [15:0]        bank_crc_s1, bank_crc_s2;
+    logic [1:0]         tree_idx_s1, tree_idx_s2;
+    logic [2:0]         rf_s1, rf_s2, lf_s1, lf_s2, rtf_s1, rtf_s2;
+    logic signed [15:0] rt_s1, rt_s2, lt_s1, lt_s2, rtt_s1, rtt_s2;
+    logic signed [15:0] l0_s1, l0_s2, l1_s1, l1_s2, l2_s1, l2_s2, l3_s1, l3_s2;
+
+    logic               wdog_kick_s1, wdog_kick_s2, wdog_kick_s3;
+    logic               commit_s1, commit_s2, commit_s3;
+    logic               swap_s1, swap_s2, swap_s3;
+    logic               rb_s1, rb_s2, rb_s3;
+    logic               twe_s1, twe_s2, twe_s3;
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            op_mode_s1   <= 2'd0; op_mode_s2   <= 2'd0;
+            kill_s1      <= 1'b0; kill_s2      <= 1'b0;
+            fail_open_s1 <= 1'b1; fail_open_s2 <= 1'b1;
+            wdog_en_s1   <= 1'b1; wdog_en_s2   <= 1'b1;
+            wdog_lim_s1  <= 32'd1000; wdog_lim_s2 <= 32'd1000;
+            max_not_s1   <= 32'sd50000000; max_not_s2 <= 32'sd50000000;
+            max_pos_s1   <= 16'sd50; max_pos_s2 <= 16'sd50;
+            max_col_s1   <= 16'sd200; max_col_s2 <= 16'sd200;
+            max_rate_s1  <= 5'd12; max_rate_s2 <= 5'd12;
+            skew_s1      <= 4'd2; skew_s2 <= 4'd2;
+            t_sell_s1    <= -16'sd80; t_sell_s2 <= -16'sd80;
+            t_buy_s1     <= 16'sd80;  t_buy_s2  <= 16'sd80;
+
+            bank_sel_s1  <= 1'b0; bank_sel_s2 <= 1'b0;
+            bank_crc_s1  <= 16'd0; bank_crc_s2 <= 16'd0;
+            tree_idx_s1  <= 2'd0; tree_idx_s2 <= 2'd0;
+            rf_s1 <= 3'd0; rf_s2 <= 3'd0; lf_s1 <= 3'd0; lf_s2 <= 3'd0; rtf_s1 <= 3'd0; rtf_s2 <= 3'd0;
+            rt_s1 <= 16'sd0; rt_s2 <= 16'sd0; lt_s1 <= 16'sd0; lt_s2 <= 16'sd0; rtt_s1 <= 16'sd0; rtt_s2 <= 16'sd0;
+            l0_s1 <= 16'sd0; l0_s2 <= 16'sd0; l1_s1 <= 16'sd0; l1_s2 <= 16'sd0;
+            l2_s1 <= 16'sd0; l2_s2 <= 16'sd0; l3_s1 <= 16'sd0; l3_s2 <= 16'sd0;
+
+            wdog_kick_s1 <= 1'b0; wdog_kick_s2 <= 1'b0; wdog_kick_s3 <= 1'b0;
+            commit_s1    <= 1'b0; commit_s2    <= 1'b0; commit_s3    <= 1'b0;
+            swap_s1      <= 1'b0; swap_s2      <= 1'b0; swap_s3      <= 1'b0;
+            rb_s1        <= 1'b0; rb_s2        <= 1'b0; rb_s3        <= 1'b0;
+            twe_s1       <= 1'b0; twe_s2       <= 1'b0; twe_s3       <= 1'b0;
+        end else begin
+            op_mode_s1   <= r_op_mode;           op_mode_s2   <= op_mode_s1;
+            kill_s1      <= r_kill_switch;       kill_s2      <= kill_s1;
+            fail_open_s1 <= r_fail_open_en;      fail_open_s2 <= fail_open_s1;
+            wdog_en_s1   <= r_watchdog_en;       wdog_en_s2   <= wdog_en_s1;
+            wdog_lim_s1  <= r_wdog_limit;        wdog_lim_s2  <= wdog_lim_s1;
+            max_not_s1   <= r_max_notional;      max_not_s2   <= max_not_s1;
+            max_pos_s1   <= r_max_pos;           max_pos_s2   <= max_pos_s1;
+            max_col_s1   <= r_max_collar;        max_col_s2   <= max_col_s1;
+            max_rate_s1  <= r_max_rate;          max_rate_s2  <= max_rate_s1;
+            skew_s1      <= r_skew_shift;        skew_s2      <= skew_s1;
+            t_sell_s1    <= r_toxic_sell_thresh; t_sell_s2    <= t_sell_s1;
+            t_buy_s1     <= r_toxic_buy_thresh;  t_buy_s2     <= t_buy_s1;
+
+            bank_sel_s1  <= r_bank_sel;     bank_sel_s2 <= bank_sel_s1;
+            bank_crc_s1  <= r_bank_crc;     bank_crc_s2 <= bank_crc_s1;
+            tree_idx_s1  <= r_tree_idx;     tree_idx_s2 <= tree_idx_s1;
+            rf_s1        <= r_root_feat;    rf_s2       <= rf_s1;
+            lf_s1        <= r_left_feat;    lf_s2       <= lf_s1;
+            rtf_s1       <= r_right_feat;   rtf_s2      <= rtf_s1;
+            rt_s1        <= r_root_thresh;  rt_s2       <= rt_s1;
+            lt_s1        <= r_left_thresh;  lt_s2       <= lt_s1;
+            rtt_s1       <= r_right_thresh; rtt_s2      <= rtt_s1;
+            l0_s1        <= r_leaf0;        l0_s2       <= l0_s1;
+            l1_s1        <= r_leaf1;        l1_s2       <= l1_s1;
+            l2_s1        <= r_leaf2;        l2_s2       <= l2_s1;
+            l3_s1        <= r_leaf3;        l3_s2       <= l3_s1;
+
+            wdog_kick_s1 <= tog_wdog_kick;   wdog_kick_s2 <= wdog_kick_s1; wdog_kick_s3 <= wdog_kick_s2;
+            commit_s1    <= tog_bank_commit; commit_s2    <= commit_s1;    commit_s3    <= commit_s2;
+            swap_s1      <= tog_bank_swap;   swap_s2      <= swap_s1;      swap_s3      <= swap_s2;
+            rb_s1        <= tog_hw_rollback; rb_s2        <= rb_s1;        rb_s3        <= rb_s2;
+            twe_s1       <= tog_tree_we;     twe_s2       <= twe_s1;       twe_s3       <= twe_s2;
+        end
+    end
+
+    assign cfg_op_mode           = op_mode_s2;
+    assign cfg_kill_switch       = kill_s2;
+    assign cfg_fail_open_en      = fail_open_s2;
+    assign cfg_watchdog_en       = wdog_en_s2;
+    assign cfg_wdog_limit        = wdog_lim_s2;
+    assign cfg_max_notional      = max_not_s2;
+    assign cfg_max_pos           = max_pos_s2;
+    assign cfg_max_collar        = max_col_s2;
+    assign cfg_max_rate          = max_rate_s2;
+    assign cfg_skew_shift        = skew_s2;
+    assign cfg_toxic_sell_thresh = t_sell_s2;
+    assign cfg_toxic_buy_thresh  = t_buy_s2;
+
+    assign cfg_bank_sel    = bank_sel_s2;
+    assign cfg_bank_crc    = bank_crc_s2;
+    assign cfg_tree_idx    = tree_idx_s2;
+    assign cfg_tree_data   = '{
+        root_feat:    rf_s2,
+        root_thresh:  rt_s2,
+        left_feat:    lf_s2,
+        left_thresh:  lt_s2,
+        right_feat:   rtf_s2,
+        right_thresh: rtt_s2,
+        leaf0:        l0_s2,
+        leaf1:        l1_s2,
+        leaf2:        l2_s2,
+        leaf3:        l3_s2
+    };
+
+    assign watchdog_kick_pulse = (wdog_kick_s2 ^ wdog_kick_s3);
+    assign cfg_bank_commit     = (commit_s2    ^ commit_s3);
+    assign cfg_bank_swap       = (swap_s2      ^ swap_s3);
+    assign hw_rollback_req     = (rb_s2        ^ rb_s3);
+    assign cfg_tree_we         = (twe_s2       ^ twe_s3);
+
+endmodule
