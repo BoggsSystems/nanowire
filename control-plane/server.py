@@ -96,6 +96,9 @@ class ControlPlaneState:
                 "mode": int(sym_cfg.get("mode", 2)),
                 "skew_shift": int(sym_cfg.get("skew_shift", 0)),
                 "max_pos": int(sym_cfg.get("max_pos", 0)),
+                "group_id": int(sym_cfg.get("group_id", 0)),
+                "opt_role": int(sym_cfg.get("opt_role", 0)),
+                "opt_delta": int(sym_cfg.get("opt_delta", 0)),
             }
         self.audit_count: int = 0
         self.last_hash: str = "0" * 64
@@ -114,6 +117,7 @@ class ControlPlaneState:
                 self.rtl_bridge.provision_symbol(
                     s_rec["slot_id"], s_rec["sec_id"], s_rec["enabled"],
                     s_rec["kill"], s_rec["mode"], s_rec["skew_shift"], s_rec["max_pos"],
+                    s_rec["group_id"], s_rec["opt_role"], s_rec["opt_delta"],
                 )
 
         self.record_audit("SYSTEM", "INIT", {"appliance_id": self.cfg["appliance_id"], "op_mode": self.op_mode, "rtl_attached": self.rtl_bridge is not None})
@@ -172,6 +176,7 @@ class ControlPlaneState:
                 "hw_cancels": hw["hw_cancels"] if hw else 0,
                 "shadow_cancels": hw["shadow_cancels"] if hw else 0,
                 "races_absorbed": hw["races_absorbed"] if hw else 0,
+                "mass_cancels": hw["mass_cancels"] if hw else 0,
                 "last_ptp_ts_ns": hw["last_ptp_ts_ns"] if hw else 0,
             },
         }
@@ -289,6 +294,9 @@ def make_handler(state: ControlPlaneState):
                     "# HELP nanowire_races_absorbed_total Photo-finish fill-vs-cancel races absorbed",
                     "# TYPE nanowire_races_absorbed_total counter",
                     f"nanowire_races_absorbed_total {s['telemetry_hw']['races_absorbed']}",
+                    "# HELP nanowire_mass_cancels_total Options asymmetric mass-cancel packets emitted",
+                    "# TYPE nanowire_mass_cancels_total counter",
+                    f"nanowire_mass_cancels_total {s['telemetry_hw']['mass_cancels']}",
                     "# HELP nanowire_bypass_relay_enabled 1 if optical bypass relay is active",
                     "# TYPE nanowire_bypass_relay_enabled gauge",
                     f"nanowire_bypass_relay_enabled {1 if s['telemetry_hw']['bypass_relay_en'] else 0}",
@@ -457,12 +465,16 @@ def make_handler(state: ControlPlaneState):
                         "mode": int(body.get("mode", 2)),
                         "skew_shift": int(body.get("skew_shift", 0)),
                         "max_pos": int(body.get("max_pos", 0)),
+                        "group_id": int(body.get("group_id", 0)),
+                        "opt_role": int(body.get("opt_role", 0)),
+                        "opt_delta": int(body.get("opt_delta", 0)),
                     }
                     state.symbols[slot_id] = rec
                     if state.rtl_bridge is not None:
                         state.rtl_bridge.provision_symbol(
                             rec["slot_id"], rec["sec_id"], rec["enabled"],
                             rec["kill"], rec["mode"], rec["skew_shift"], rec["max_pos"],
+                            rec["group_id"], rec["opt_role"], rec["opt_delta"],
                         )
                     state.record_audit(user, "SYMBOL_PROVISIONED", rec)
                     self._send_json(200, {"provisioned": rec})
@@ -484,9 +496,27 @@ def make_handler(state: ControlPlaneState):
                         state.rtl_bridge.provision_symbol(
                             rec["slot_id"], rec["sec_id"], rec["enabled"],
                             rec["kill"], rec["mode"], rec["skew_shift"], rec["max_pos"],
+                            rec["group_id"], rec["opt_role"], rec["opt_delta"],
                         )
                     state.record_audit(user, "SYMBOL_KILL_SWITCH", {"slot_id": slot_id, "symbol": rec["symbol"], "engaged": engaged})
                     self._send_json(200, {"slot_id": slot_id, "kill": engaged, "symbol": rec["symbol"]})
+                    return
+
+                if self.path == "/api/options/mass-cancel":
+                    if role != "risk_officer":
+                        state.record_audit(user, "DENIED_OPTIONS_MASS_CANCEL", {"role": role})
+                        self._send_json(403, {"error": "forbidden: requires risk_officer role"})
+                        return
+                    group_id = int(body.get("group_id", 0))
+                    mask = int(body.get("mask", 3))
+                    min_delta = int(body.get("min_delta", 0))
+                    if group_id <= 0 or group_id > 63:
+                        self._send_json(400, {"error": "group_id must be 1..63"})
+                        return
+                    if state.rtl_bridge is not None:
+                        state.rtl_bridge.trigger_mass_cancel(group_id, mask, min_delta)
+                    state.record_audit(user, "OPTIONS_MASS_CANCEL", {"group_id": group_id, "mask": mask, "min_delta": min_delta})
+                    self._send_json(200, {"group_id": group_id, "mask": mask, "min_delta": min_delta, "triggered": True})
                     return
 
                 self._send_json(404, {"error": "not_found"})

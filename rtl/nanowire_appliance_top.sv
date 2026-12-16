@@ -96,6 +96,13 @@ module nanowire_appliance_top
     logic [1:0]         cfg_sym_mode;
     logic [3:0]         cfg_sym_skew_shift;
     logic [15:0]        cfg_sym_max_pos;
+    logic [5:0]         cfg_sym_group_id;
+    logic [1:0]         cfg_sym_opt_role;
+    logic [7:0]         cfg_sym_opt_delta;
+    logic               cfg_mass_cxl_req;
+    logic [5:0]         cfg_mass_cxl_group;
+    logic [1:0]         cfg_mass_cxl_mask;
+    logic [7:0]         cfg_mass_cxl_min_delta;
 
     // -------------------------------------------------------------------------
     // Safety Interlocks: PTP Clock-Lock, Watchdog & Optical Bypass
@@ -137,6 +144,7 @@ module nanowire_appliance_top
     logic [31:0] cnt_hw_cancels;
     logic [31:0] cnt_shadow_cancels;
     logic [31:0] cnt_races_absorbed;
+    logic [31:0] cnt_mass_cancels;
     logic [63:0] last_ptp_ts_ns;
 
     logic        active_bank_r;
@@ -198,6 +206,13 @@ module nanowire_appliance_top
         .cfg_sym_mode          (cfg_sym_mode),
         .cfg_sym_skew_shift    (cfg_sym_skew_shift),
         .cfg_sym_max_pos       (cfg_sym_max_pos),
+        .cfg_sym_group_id      (cfg_sym_group_id),
+        .cfg_sym_opt_role      (cfg_sym_opt_role),
+        .cfg_sym_opt_delta     (cfg_sym_opt_delta),
+        .cfg_mass_cxl_req      (cfg_mass_cxl_req),
+        .cfg_mass_cxl_group    (cfg_mass_cxl_group),
+        .cfg_mass_cxl_mask     (cfg_mass_cxl_mask),
+        .cfg_mass_cxl_min_delta(cfg_mass_cxl_min_delta),
 
         .st_tx_laser_en        (tx_laser_en),
         .st_bypass_relay_en    (bypass_relay_en),
@@ -210,6 +225,7 @@ module nanowire_appliance_top
         .cnt_hw_cancels        (cnt_hw_cancels),
         .cnt_shadow_cancels    (cnt_shadow_cancels),
         .cnt_races_absorbed    (cnt_races_absorbed),
+        .cnt_mass_cancels      (cnt_mass_cancels),
         .last_ptp_ts_ns        (last_ptp_ts_ns)
     );
 
@@ -269,6 +285,9 @@ module nanowire_appliance_top
     logic [1:0]  sym_cfg_mode;
     logic [3:0]  sym_cfg_skew_shift;
     logic [15:0] sym_cfg_max_pos;
+    logic [5:0]  sym_cfg_group_id;
+    logic [1:0]  sym_cfg_opt_role;
+    logic [7:0]  sym_cfg_opt_delta;
     logic        lut_hit_unused;
     logic [9:0]  lut_sym_unused;
 
@@ -283,6 +302,9 @@ module nanowire_appliance_top
         .cfg_sym_mode       (cfg_sym_mode),
         .cfg_sym_skew_shift (cfg_sym_skew_shift),
         .cfg_sym_max_pos    (cfg_sym_max_pos),
+        .cfg_sym_group_id   (cfg_sym_group_id),
+        .cfg_sym_opt_role   (cfg_sym_opt_role),
+        .cfg_sym_opt_delta  (cfg_sym_opt_delta),
         .lookup_req         (1'b0),
         .lookup_sec_id      (32'd0),
         .lookup_hit         (lut_hit_unused),
@@ -292,7 +314,10 @@ module nanowire_appliance_top
         .rd_sym_kill        (sym_cfg_kill),
         .rd_sym_mode        (sym_cfg_mode),
         .rd_sym_skew_shift  (sym_cfg_skew_shift),
-        .rd_sym_max_pos     (sym_cfg_max_pos)
+        .rd_sym_max_pos     (sym_cfg_max_pos),
+        .rd_sym_group_id    (sym_cfg_group_id),
+        .rd_sym_opt_role    (sym_cfg_opt_role),
+        .rd_sym_opt_delta   (sym_cfg_opt_delta)
     );
 
     // -------------------------------------------------------------------------
@@ -306,6 +331,10 @@ module nanowire_appliance_top
     logic [9:0]         core_evt_sym;
     logic signed [15:0] core_evt_ml_score, core_evt_cur_pos;
     logic               core_evt_bank_epoch;
+    logic               core_mass_cxl_valid;
+    logic [5:0]         core_mass_cxl_group;
+    logic [1:0]         core_mass_cxl_mask;
+    logic [7:0]         core_mass_cxl_min_delta;
 
     nanowire_bram_core u_core (
         .clk                   (clk),
@@ -331,12 +360,19 @@ module nanowire_appliance_top
         .cfg_sym_we            (cfg_sym_we),
         .cfg_sym_slot          (cfg_sym_slot),
         .cfg_sym_kill          (cfg_sym_kill),
+        .cfg_mass_cxl_req      (cfg_mass_cxl_req),
+        .cfg_mass_cxl_group    (cfg_mass_cxl_group),
+        .cfg_mass_cxl_mask     (cfg_mass_cxl_mask),
+        .cfg_mass_cxl_min_delta(cfg_mass_cxl_min_delta),
         .sym_cfg_rd_id         (sym_cfg_rd_id),
         .sym_cfg_enabled       (sym_cfg_enabled),
         .sym_cfg_kill          (sym_cfg_kill),
         .sym_cfg_mode          (sym_cfg_mode),
         .sym_cfg_skew_shift    (sym_cfg_skew_shift),
         .sym_cfg_max_pos       (sym_cfg_max_pos),
+        .sym_cfg_group_id      (sym_cfg_group_id),
+        .sym_cfg_opt_role      (sym_cfg_opt_role),
+        .sym_cfg_opt_delta     (sym_cfg_opt_delta),
         .md_valid              (wp_md_valid),
         .md_sym_id             (wp_sym_id),
         .md_bid_px             (wp_bid_px),
@@ -372,7 +408,11 @@ module nanowire_appliance_top
         .evt_ml_score          (core_evt_ml_score),
         .evt_cur_pos           (core_evt_cur_pos),
         .evt_bank_epoch        (core_evt_bank_epoch),
-        .swap_rejected         (core_swap_rejected_w)
+        .swap_rejected         (core_swap_rejected_w),
+        .tx_mass_cxl_valid     (core_mass_cxl_valid),
+        .tx_mass_cxl_group     (core_mass_cxl_group),
+        .tx_mass_cxl_mask      (core_mass_cxl_mask),
+        .tx_mass_cxl_min_delta (core_mass_cxl_min_delta)
     );
 
     assign active_bank_out = active_bank_r;
@@ -383,6 +423,7 @@ module nanowire_appliance_top
             cnt_hw_cancels     <= 32'd0;
             cnt_shadow_cancels <= 32'd0;
             cnt_races_absorbed <= 32'd0;
+            cnt_mass_cancels   <= 32'd0;
             last_ptp_ts_ns     <= 64'd0;
             active_bank_r      <= 1'b0;
             bank_armed_r[0]    <= 1'b1;
@@ -401,6 +442,9 @@ module nanowire_appliance_top
             if (core_absorb_cxl_rej) begin
                 cnt_races_absorbed <= cnt_races_absorbed + 32'd1;
             end
+            if (core_mass_cxl_valid && tx_laser_en && !bypass_relay_en) begin
+                cnt_mass_cancels <= cnt_mass_cancels + 32'd1;
+            end
 
             if (cfg_bank_commit) begin
                 bank_armed_r[cfg_bank_sel] <= 1'b1;
@@ -416,7 +460,7 @@ module nanowire_appliance_top
     // -------------------------------------------------------------------------
     // AXI-Stream Cancel Emitter & Compliance Mirror TAP
     // -------------------------------------------------------------------------
-    wire [3:0] tap_flags_w = {core_absorb_cxl_rej, core_rollback_evt, core_shadow_cxl_evt, core_hw_cxl_valid};
+    wire [3:0] tap_flags_w = {core_absorb_cxl_rej, core_rollback_evt, core_shadow_cxl_evt, core_hw_cxl_valid | core_mass_cxl_valid};
 
     cancel_emitter u_emitter (
         .clk               (clk),
@@ -429,6 +473,10 @@ module nanowire_appliance_top
         .hw_cxl_frame      (core_hw_cxl_frame),
         .hw_cxl_seq        (core_hw_cxl_seq),
         .tcp_seq_offset    (core_tcp_seq_offset),
+        .mass_cxl_valid    (core_mass_cxl_valid),
+        .mass_cxl_group    (core_mass_cxl_group),
+        .mass_cxl_mask     (core_mass_cxl_mask),
+        .mass_cxl_min_delta(core_mass_cxl_min_delta),
         .tap_valid         (tap_flags_w != 4'd0),
         .tap_ptp_ts_ns     (ptp_ts_ns),
         .tap_sym_id        (core_evt_sym),

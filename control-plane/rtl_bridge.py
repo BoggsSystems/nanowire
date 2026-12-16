@@ -26,6 +26,8 @@ REG_TREE_LEAF3_WE = 0x0034
 REG_SYM_SLOT = 0x0040
 REG_SYM_MAX_POS = 0x0044
 REG_SYM_SECID_WE = 0x0048
+REG_SYM_OPT_CFG = 0x004C
+REG_MASS_CXL_CMD = 0x0050
 
 REG_CNT_TICKS = 0x0100
 REG_CNT_HW_CANCELS = 0x0104
@@ -33,6 +35,7 @@ REG_CNT_SHADOW_CANCELS = 0x0108
 REG_CNT_RACES_ABSORBED = 0x010C
 REG_LAST_PTP_LO = 0x0110
 REG_LAST_PTP_HI = 0x0114
+REG_CNT_MASS_CANCELS = 0x0118
 
 
 def _u16(val: int) -> int:
@@ -143,6 +146,9 @@ class RtlAxiBridge:
         mode: int = 2,
         skew_shift: int = 0,
         max_pos: int = 0,
+        group_id: int = 0,
+        opt_role: int = 0,
+        opt_delta: int = 0,
     ) -> None:
         reg_slot = (
             (int(slot_id) & 0x3FF)
@@ -151,9 +157,19 @@ class RtlAxiBridge:
             | ((int(mode) & 0x3) << 12)
             | ((int(skew_shift) & 0xF) << 14)
         )
+        reg_opt = (
+            (int(group_id) & 0x3F)
+            | ((int(opt_role) & 0x3) << 6)
+            | ((int(opt_delta) & 0xFF) << 8)
+        )
         self.axi_write(REG_SYM_SLOT, reg_slot)
         self.axi_write(REG_SYM_MAX_POS, _u16(max_pos))
+        self.axi_write(REG_SYM_OPT_CFG, reg_opt)
         self.axi_write(REG_SYM_SECID_WE, _u32(sec_id))
+
+    def trigger_mass_cancel(self, group_id: int, mask: int = 3, min_delta: int = 0) -> None:
+        cmd = (int(group_id) & 0x3F) | ((int(mask) & 0x3) << 6) | ((int(min_delta) & 0xFF) << 8)
+        self.axi_write(REG_MASS_CXL_CMD, cmd)
 
     def read_telemetry(self) -> dict[str, Any]:
         status = self.axi_read(REG_STATUS)
@@ -161,6 +177,7 @@ class RtlAxiBridge:
         hw_cancels = self.axi_read(REG_CNT_HW_CANCELS)
         shadow_cancels = self.axi_read(REG_CNT_SHADOW_CANCELS)
         races_absorbed = self.axi_read(REG_CNT_RACES_ABSORBED)
+        mass_cancels = self.axi_read(REG_CNT_MASS_CANCELS)
         ptp_lo = self.axi_read(REG_LAST_PTP_LO)
         ptp_hi = self.axi_read(REG_LAST_PTP_HI)
         return {
@@ -175,6 +192,7 @@ class RtlAxiBridge:
             "hw_cancels": hw_cancels,
             "shadow_cancels": shadow_cancels,
             "races_absorbed": races_absorbed,
+            "mass_cancels": mass_cancels,
             "last_ptp_ts_ns": (ptp_hi << 32) | ptp_lo,
         }
 

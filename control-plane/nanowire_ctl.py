@@ -70,9 +70,19 @@ def main() -> None:
     p_sprov.add_argument("--max-pos", type=int, default=0)
     p_sprov.add_argument("--skew", type=int, default=0)
     p_sprov.add_argument("--mode", type=int, default=2)
+    p_sprov.add_argument("--group-id", type=int, default=0)
+    p_sprov.add_argument("--opt-role", type=int, default=0)
+    p_sprov.add_argument("--delta", type=int, default=0)
     p_skill = s_sub.add_parser("kill")
     p_skill.add_argument("--slot", type=int, required=True)
     p_skill.add_argument("--state", choices=["on", "off"], default="on")
+
+    p_opt = sub.add_parser("options")
+    o_sub = p_opt.add_subparsers(dest="opt_cmd", required=True)
+    p_mc = o_sub.add_parser("mass-cancel")
+    p_mc.add_argument("--group-id", type=int, required=True)
+    p_mc.add_argument("--mask", type=int, default=3)
+    p_mc.add_argument("--min-delta", type=int, default=0)
 
     args = parser.parse_args()
 
@@ -123,6 +133,9 @@ def main() -> None:
                     "max_pos": args.max_pos,
                     "skew_shift": args.skew,
                     "mode": args.mode,
+                    "group_id": args.group_id,
+                    "opt_role": args.opt_role,
+                    "opt_delta": args.delta,
                 },
             )
         else:
@@ -132,6 +145,13 @@ def main() -> None:
                 args.token,
                 {"slot_id": args.slot, "engaged": args.state == "on"},
             )
+    elif args.cmd == "options":
+        code, out = api_call(
+            f"{args.url}/api/options/mass-cancel",
+            "POST",
+            args.token,
+            {"group_id": args.group_id, "mask": args.mask, "min_delta": args.min_delta},
+        )
     else:
         raise SystemExit(1)
 

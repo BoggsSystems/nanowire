@@ -251,12 +251,16 @@ public:
     }
 
     void provision_symbol(uint16_t slot, uint32_t sec_id, bool enabled, bool kill,
-                          uint8_t mode, uint8_t skew, int16_t max_pos) {
+                          uint8_t mode, uint8_t skew, int16_t max_pos,
+                          uint8_t group_id = 0, uint8_t opt_role = 0, uint8_t opt_delta = 0) {
         uint32_t reg_slot = (slot & 0x3FF) | ((enabled ? 1U : 0U) << 10) |
                             ((kill ? 1U : 0U) << 11) | ((uint32_t)(mode & 3) << 12) |
                             ((uint32_t)(skew & 0xF) << 14);
+        uint32_t reg_opt = (group_id & 0x3F) | ((uint32_t)(opt_role & 3) << 6) |
+                           ((uint32_t)opt_delta << 8);
         axi_write(0x0040, reg_slot);
         axi_write(0x0044, (uint16_t)max_pos);
+        axi_write(0x004C, reg_opt);
         axi_write(0x0048, sec_id);
     }
 };
@@ -380,15 +384,45 @@ static bool run_7_scenarios() {
     }
     std::cout << "[PASS] Scenario 7: 1,024-Symbol BRAM Isolation, SecurityID LUT & Per-Symbol Kill\n";
 
-    // Scenario 8: Hardware Watchdog Expiry -> bypass_relay_en==1, tx_laser_en==0
+    // Scenario 8: Options Underlying-Driven Asymmetric Mass-Cancel + Dynamic Delta + SHADOW_TAP Lockout
+    h.provision_symbol(10, 770010, true, false, 2, 0, 0, 1, 1, 255); // NVDA underlying, group=1, role=UNDERLYING
+    h.provision_symbol(20, 770020, true, false, 2, 0, 0, 2, 1, 255); // SPY underlying, group=2
+    h.oe_frames.clear();
+    // Upward toxic sweep on NVDA (lead_mid=1015 > mid=1001 -> score=+120 -> min_delta=38, mask=2'b10 PULL_CALL_ASK_PUT_BID)
+    h.send_md_tick(10, 1000, 10, 1002, 10, 0, 5, 1015, 0);
+    if (h.oe_frames.size() != 1 || (h.oe_frames[0].b0 & 0xFF) != 0xC2 ||
+        ((h.oe_frames[0].b0 >> 8) & 0x3F) != 1 || ((h.oe_frames[0].b0 >> 14) & 0x3) != 2 ||
+        ((h.oe_frames[0].b0 >> 16) & 0xFF) != 38 || h.axi_read(0x0118) != 1) {
+        std::cerr << "[FAIL] Scenario 8a: Options UP Mass-Cancel mismatch\n";
+        return false;
+    }
+    h.oe_frames.clear();
+    // Downward toxic sweep on NVDA (lead_mid=990 < mid=1001 -> mask=2'b01 PULL_CALL_BID_PUT_ASK)
+    h.send_md_tick(10, 1000, 10, 1002, 10, 0, 5, 990, 0);
+    if (h.oe_frames.size() != 1 || (h.oe_frames[0].b0 & 0xFF) != 0xC2 ||
+        ((h.oe_frames[0].b0 >> 14) & 0x3) != 1 || h.axi_read(0x0118) != 2) {
+        std::cerr << "[FAIL] Scenario 8b: Options DOWN Mass-Cancel mismatch\n";
+        return false;
+    }
+    // SHADOW_TAP lockout must block 0xC2 Mass-Cancel egress
+    h.axi_write(0x0000, (1 << 5) | (1 << 4) | (1 << 3) | 0x0); // SHADOW_TAP
+    h.oe_frames.clear();
+    h.send_md_tick(10, 1000, 10, 1002, 10, 0, 5, 1015, 0);
+    if (!h.oe_frames.empty()) {
+        std::cerr << "[FAIL] Scenario 8c: SHADOW_TAP failed to block Mass-Cancel\n";
+        return false;
+    }
+    std::cout << "[PASS] Scenario 8: Options Asymmetric Mass-Cancel (0xC2), Dynamic Delta & SHADOW Lockout\n";
+
+    // Scenario 9: Hardware Watchdog Expiry -> bypass_relay_en==1, tx_laser_en==0
     h.axi_write(0x0018, 20); // short watchdog limit
     h.axi_write(0x0000, (1 << 5) | (1 << 4) | (1 << 3) | 0x2); // kick
     h.step_clk(40);
     if (h.dut->watchdog_expired_out != 1 || h.dut->bypass_relay_en != 1 || h.dut->tx_laser_en != 0) {
-        std::cerr << "[FAIL] Scenario 8: Watchdog optical bypass failed\n";
+        std::cerr << "[FAIL] Scenario 9: Watchdog optical bypass failed\n";
         return false;
     }
-    std::cout << "[PASS] Scenario 8: Hardware Watchdog Expiry -> Fail-Open Optical Bypass\n";
+    std::cout << "[PASS] Scenario 9: Hardware Watchdog Expiry -> Fail-Open Optical Bypass\n";
     return true;
 }
 
@@ -551,6 +585,6 @@ int main(int argc, char** argv) {
     if (!run_7_scenarios()) {
         return 1;
     }
-    std::cout << "ALL 8 APPLIANCE HARDWARE SCENARIOS PASSED\n";
+    std::cout << "ALL 9 APPLIANCE HARDWARE SCENARIOS PASSED\n";
     return 0;
 }

@@ -63,6 +63,15 @@ module axi_lite_csr
     output logic [1:0]         cfg_sym_mode,
     output logic [3:0]         cfg_sym_skew_shift,
     output logic [15:0]        cfg_sym_max_pos,
+    output logic [5:0]         cfg_sym_group_id,
+    output logic [1:0]         cfg_sym_opt_role,
+    output logic [7:0]         cfg_sym_opt_delta,
+
+    // Manual Options Mass-Cancel Trigger (clk domain)
+    output logic               cfg_mass_cxl_req,
+    output logic [5:0]         cfg_mass_cxl_group,
+    output logic [1:0]         cfg_mass_cxl_mask,
+    output logic [7:0]         cfg_mass_cxl_min_delta,
 
     // Live Hardware Status & Telemetry Inputs (clk domain)
     input  logic               st_tx_laser_en,
@@ -76,6 +85,7 @@ module axi_lite_csr
     input  logic [31:0]        cnt_hw_cancels,
     input  logic [31:0]        cnt_shadow_cancels,
     input  logic [31:0]        cnt_races_absorbed,
+    input  logic [31:0]        cnt_mass_cancels,
     input  logic [63:0]        last_ptp_ts_ns
 );
 
@@ -118,6 +128,7 @@ module axi_lite_csr
     logic tog_hw_rollback;
     logic tog_tree_we;
     logic tog_sym_we;
+    logic tog_mass_cxl;
 
     logic [9:0]  r_sym_slot;
     logic        r_sym_enabled, r_sym_kill;
@@ -125,6 +136,12 @@ module axi_lite_csr
     logic [3:0]  r_sym_skew_shift;
     logic [15:0] r_sym_max_pos;
     logic [31:0] r_sym_sec_id;
+    logic [5:0]  r_sym_group_id;
+    logic [1:0]  r_sym_opt_role;
+    logic [7:0]  r_sym_opt_delta;
+    logic [5:0]  r_mass_cxl_group;
+    logic [1:0]  r_mass_cxl_mask;
+    logic [7:0]  r_mass_cxl_min_delta;
 
     // 2-FF Readback Sync (clk -> s_axi_aclk)
     logic [7:0]  st_vec_m1, st_vec_m2;
@@ -132,6 +149,7 @@ module axi_lite_csr
     logic [31:0] cnt_hw_cxl_m1, cnt_hw_cxl_m2;
     logic [31:0] cnt_sh_cxl_m1, cnt_sh_cxl_m2;
     logic [31:0] cnt_races_m1, cnt_races_m2;
+    logic [31:0] cnt_mass_m1, cnt_mass_m2;
     logic [63:0] ptp_ts_m1, ptp_ts_m2;
 
     always_ff @(posedge s_axi_aclk) begin
@@ -141,6 +159,7 @@ module axi_lite_csr
             cnt_hw_cxl_m1 <= 32'd0; cnt_hw_cxl_m2 <= 32'd0;
             cnt_sh_cxl_m1 <= 32'd0; cnt_sh_cxl_m2 <= 32'd0;
             cnt_races_m1  <= 32'd0; cnt_races_m2  <= 32'd0;
+            cnt_mass_m1   <= 32'd0; cnt_mass_m2   <= 32'd0;
             ptp_ts_m1     <= 64'd0; ptp_ts_m2     <= 64'd0;
         end else begin
             st_vec_m1     <= {st_effective_op_mode, st_swap_rejected, st_watchdog_expired,
@@ -150,6 +169,7 @@ module axi_lite_csr
             cnt_hw_cxl_m1 <= cnt_hw_cancels;     cnt_hw_cxl_m2 <= cnt_hw_cxl_m1;
             cnt_sh_cxl_m1 <= cnt_shadow_cancels; cnt_sh_cxl_m2 <= cnt_sh_cxl_m1;
             cnt_races_m1  <= cnt_races_absorbed; cnt_races_m2  <= cnt_races_m1;
+            cnt_mass_m1   <= cnt_mass_cancels;   cnt_mass_m2   <= cnt_mass_m1;
             ptp_ts_m1     <= last_ptp_ts_ns;     ptp_ts_m2     <= ptp_ts_m1;
         end
     end
@@ -207,6 +227,7 @@ module axi_lite_csr
             tog_hw_rollback     <= 1'b0;
             tog_tree_we         <= 1'b0;
             tog_sym_we          <= 1'b0;
+            tog_mass_cxl        <= 1'b0;
             r_sym_slot          <= 10'd0;
             r_sym_enabled       <= 1'b1;
             r_sym_kill          <= 1'b0;
@@ -214,6 +235,12 @@ module axi_lite_csr
             r_sym_skew_shift    <= 4'd0;
             r_sym_max_pos       <= 16'd0;
             r_sym_sec_id        <= 32'd0;
+            r_sym_group_id      <= 6'd0;
+            r_sym_opt_role      <= 2'd0;
+            r_sym_opt_delta     <= 8'd0;
+            r_mass_cxl_group    <= 6'd0;
+            r_mass_cxl_mask     <= 2'd0;
+            r_mass_cxl_min_delta <= 8'd0;
         end else begin
             // Write channel latching
             if (s_axi_awvalid && s_axi_awready && !wr_fire_w) begin
@@ -298,6 +325,17 @@ module axi_lite_csr
                         r_sym_sec_id <= wr_data_w;
                         tog_sym_we   <= ~tog_sym_we;
                     end
+                    10'h013: begin // 0x004C REG_SYM_OPT_CFG
+                        r_sym_group_id  <= wr_data_w[5:0];
+                        r_sym_opt_role  <= wr_data_w[7:6];
+                        r_sym_opt_delta <= wr_data_w[15:8];
+                    end
+                    10'h014: begin // 0x0050 REG_MASS_CXL_CMD
+                        r_mass_cxl_group     <= wr_data_w[5:0];
+                        r_mass_cxl_mask      <= wr_data_w[7:6];
+                        r_mass_cxl_min_delta <= wr_data_w[15:8];
+                        tog_mass_cxl         <= ~tog_mass_cxl;
+                    end
                     default: ;
                 endcase
             end
@@ -319,12 +357,14 @@ module axi_lite_csr
                     10'h010: s_axi_rdata <= {14'd0, r_sym_skew_shift, r_sym_mode, r_sym_kill, r_sym_enabled, r_sym_slot};
                     10'h011: s_axi_rdata <= {16'd0, r_sym_max_pos};
                     10'h012: s_axi_rdata <= r_sym_sec_id;
+                    10'h013: s_axi_rdata <= {16'd0, r_sym_opt_delta, r_sym_opt_role, r_sym_group_id};
                     10'h040: s_axi_rdata <= cnt_ticks_m2;  // 0x0100
                     10'h041: s_axi_rdata <= cnt_hw_cxl_m2; // 0x0104
                     10'h042: s_axi_rdata <= cnt_sh_cxl_m2; // 0x0108
                     10'h043: s_axi_rdata <= cnt_races_m2;  // 0x010C
                     10'h044: s_axi_rdata <= ptp_ts_m2[31:0];  // 0x0110
                     10'h045: s_axi_rdata <= ptp_ts_m2[63:32]; // 0x0114
+                    10'h046: s_axi_rdata <= cnt_mass_m2;   // 0x0118
                     default: s_axi_rdata <= 32'h0;
                 endcase
             end
@@ -366,6 +406,13 @@ module axi_lite_csr
     logic [3:0]         sym_skew_s1, sym_skew_s2;
     logic [15:0]        sym_mpos_s1, sym_mpos_s2;
     logic [31:0]        sym_sec_s1, sym_sec_s2;
+    logic [5:0]         sym_grp_s1, sym_grp_s2;
+    logic [1:0]         sym_role_s1, sym_role_s2;
+    logic [7:0]         sym_delta_s1, sym_delta_s2;
+    logic               mcxl_s1, mcxl_s2, mcxl_s3;
+    logic [5:0]         mcxl_grp_s1, mcxl_grp_s2;
+    logic [1:0]         mcxl_msk_s1, mcxl_msk_s2;
+    logic [7:0]         mcxl_md_s1, mcxl_md_s2;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -403,6 +450,13 @@ module axi_lite_csr
             sym_skew_s1  <= 4'd0; sym_skew_s2 <= 4'd0;
             sym_mpos_s1  <= 16'd0; sym_mpos_s2 <= 16'd0;
             sym_sec_s1   <= 32'd0; sym_sec_s2  <= 32'd0;
+            sym_grp_s1   <= 6'd0;  sym_grp_s2  <= 6'd0;
+            sym_role_s1  <= 2'd0;  sym_role_s2 <= 2'd0;
+            sym_delta_s1 <= 8'd0;  sym_delta_s2 <= 8'd0;
+            mcxl_s1      <= 1'b0;  mcxl_s2 <= 1'b0; mcxl_s3 <= 1'b0;
+            mcxl_grp_s1  <= 6'd0;  mcxl_grp_s2 <= 6'd0;
+            mcxl_msk_s1  <= 2'd0;  mcxl_msk_s2 <= 2'd0;
+            mcxl_md_s1   <= 8'd0;  mcxl_md_s2  <= 8'd0;
         end else begin
             op_mode_s1   <= r_op_mode;           op_mode_s2   <= op_mode_s1;
             kill_s1      <= r_kill_switch;       kill_s2      <= kill_s1;
@@ -444,6 +498,13 @@ module axi_lite_csr
             sym_skew_s1  <= r_sym_skew_shift; sym_skew_s2 <= sym_skew_s1;
             sym_mpos_s1  <= r_sym_max_pos;   sym_mpos_s2  <= sym_mpos_s1;
             sym_sec_s1   <= r_sym_sec_id;    sym_sec_s2   <= sym_sec_s1;
+            sym_grp_s1   <= r_sym_group_id;  sym_grp_s2   <= sym_grp_s1;
+            sym_role_s1  <= r_sym_opt_role;  sym_role_s2  <= sym_role_s1;
+            sym_delta_s1 <= r_sym_opt_delta; sym_delta_s2 <= sym_delta_s1;
+            mcxl_s1      <= tog_mass_cxl;    mcxl_s2      <= mcxl_s1; mcxl_s3 <= mcxl_s2;
+            mcxl_grp_s1  <= r_mass_cxl_group; mcxl_grp_s2 <= mcxl_grp_s1;
+            mcxl_msk_s1  <= r_mass_cxl_mask;  mcxl_msk_s2 <= mcxl_msk_s1;
+            mcxl_md_s1   <= r_mass_cxl_min_delta; mcxl_md_s2 <= mcxl_md_s1;
         end
     end
 
@@ -489,5 +550,12 @@ module axi_lite_csr
     assign cfg_sym_mode        = sym_mode_s2;
     assign cfg_sym_skew_shift  = sym_skew_s2;
     assign cfg_sym_max_pos     = sym_mpos_s2;
+    assign cfg_sym_group_id    = sym_grp_s2;
+    assign cfg_sym_opt_role    = sym_role_s2;
+    assign cfg_sym_opt_delta   = sym_delta_s2;
+    assign cfg_mass_cxl_req    = (mcxl_s2 ^ mcxl_s3);
+    assign cfg_mass_cxl_group  = mcxl_grp_s2;
+    assign cfg_mass_cxl_mask   = mcxl_msk_s2;
+    assign cfg_mass_cxl_min_delta = mcxl_md_s2;
 
 endmodule

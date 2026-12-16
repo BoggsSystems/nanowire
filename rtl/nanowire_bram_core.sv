@@ -26,10 +26,14 @@ module nanowire_bram_core
     input  logic               cfg_bank_swap,
     input  logic               hw_rollback_req,
 
-    // Instant Per-Symbol Kill Pulse (from CSR write)
+    // Instant Per-Symbol Kill & Manual Mass-Cancel Pulse (from CSR)
     input  logic               cfg_sym_we,
     input  logic [9:0]         cfg_sym_slot,
     input  logic               cfg_sym_kill,
+    input  logic               cfg_mass_cxl_req,
+    input  logic [5:0]         cfg_mass_cxl_group,
+    input  logic [1:0]         cfg_mass_cxl_mask,
+    input  logic [7:0]         cfg_mass_cxl_min_delta,
 
     // Per-Symbol Config Lookup Interface (to symbol_lut)
     output logic [9:0]         sym_cfg_rd_id,
@@ -38,6 +42,9 @@ module nanowire_bram_core
     input  logic [1:0]         sym_cfg_mode,
     input  logic [3:0]         sym_cfg_skew_shift,
     input  logic [15:0]        sym_cfg_max_pos,
+    input  logic [5:0]         sym_cfg_group_id,
+    input  logic [1:0]         sym_cfg_opt_role,
+    input  logic [7:0]         sym_cfg_opt_delta,
 
     // Parsed Market Data Ingress (10-bit symbol_id)
     input  logic               md_valid,
@@ -81,7 +88,13 @@ module nanowire_bram_core
     output logic signed [15:0] evt_ml_score,
     output logic signed [15:0] evt_cur_pos,
     output logic               evt_bank_epoch,
-    output logic               swap_rejected
+    output logic               swap_rejected,
+
+    // Options Asymmetric Mass-Cancel Egress
+    output logic               tx_mass_cxl_valid,
+    output logic [5:0]         tx_mass_cxl_group,
+    output logic [1:0]         tx_mass_cxl_mask,
+    output logic [7:0]         tx_mass_cxl_min_delta
 );
 
     localparam int MAX_SYMS = 1024;
@@ -289,6 +302,11 @@ module nanowire_bram_core
     logic signed [15:0] s4_ml_score;
     logic               s4_bank_epoch, s4_rollback_event;
 
+    logic               s4_auto_mcxl_w;
+    logic [1:0]         s4_auto_mcxl_mask_w;
+    logic [7:0]         s4_auto_mcxl_delta_w;
+    logic signed [31:0] s4_abs_score_w;
+
     always_comb begin
         s4_eff_mode_w    = (!sym_cfg_enabled) ? 2'd0 :
                            ((sym_cfg_mode < global_op_mode) ? sym_cfg_mode : global_op_mode);
@@ -333,6 +351,19 @@ module nanowire_bram_core
             s4_live_cxl_bid_w = s4_cxl_bid_w;
             s4_live_cxl_ask_w = s4_cxl_ask_w;
         end
+
+        // Options Underlying-Driven Asymmetric Mass-Cancel + Dynamic Delta Cutoff
+        s4_abs_score_w = abs_s32(32'(s3_ml_score));
+        if (s4_abs_score_w >= 32'sd120) begin
+            s4_auto_mcxl_delta_w = 8'd38;  // ~0.15 Delta: violent sweep -> pull wings too
+        end else if (s4_abs_score_w >= 32'sd95) begin
+            s4_auto_mcxl_delta_w = 8'd89;  // ~0.35 Delta
+        end else begin
+            s4_auto_mcxl_delta_w = 8'd128; // ~0.50 Delta: moderate sweep -> ATM/ITM only
+        end
+        s4_auto_mcxl_mask_w = {s4_live_cxl_ask_w, s4_live_cxl_bid_w}; // [1]=UP(CallAsk+PutBid), [0]=DOWN(CallBid+PutAsk)
+        s4_auto_mcxl_w      = s3_valid && (sym_cfg_opt_role == 2'd1) && (sym_cfg_group_id != 6'd0) &&
+                              (s4_eff_mode_w == 2'd2) && (s4_live_cxl_bid_w || s4_live_cxl_ask_w);
     end
 
     always_ff @(posedge clk) begin
@@ -349,6 +380,10 @@ module nanowire_bram_core
             s4_ml_score       <= 16'sd0;
             s4_bank_epoch     <= 1'b0;
             s4_rollback_event <= 1'b0;
+            tx_mass_cxl_valid <= 1'b0;
+            tx_mass_cxl_group <= 6'd0;
+            tx_mass_cxl_mask  <= 2'd0;
+            tx_mass_cxl_min_delta <= 8'd0;
         end else begin
             s4_valid          <= s3_valid;
             s4_sym            <= s3_sym;
@@ -359,6 +394,19 @@ module nanowire_bram_core
             s4_ml_score       <= s3_ml_score;
             s4_bank_epoch     <= s3_bank_epoch;
             s4_rollback_event <= s3_rollback_event;
+            if (cfg_mass_cxl_req && (global_op_mode != 2'd0) && !global_kill_switch) begin
+                tx_mass_cxl_valid     <= 1'b1;
+                tx_mass_cxl_group     <= cfg_mass_cxl_group;
+                tx_mass_cxl_mask      <= cfg_mass_cxl_mask;
+                tx_mass_cxl_min_delta <= cfg_mass_cxl_min_delta;
+            end else if (s4_auto_mcxl_w) begin
+                tx_mass_cxl_valid     <= 1'b1;
+                tx_mass_cxl_group     <= sym_cfg_group_id;
+                tx_mass_cxl_mask      <= s4_auto_mcxl_mask_w;
+                tx_mass_cxl_min_delta <= s4_auto_mcxl_delta_w;
+            end else begin
+                tx_mass_cxl_valid     <= 1'b0;
+            end
             if (s3_valid) begin
                 bram_rate_sr[s3_sym] <= {bram_rate_sr[s3_sym][14:0], (s4_bid_ok_w || s4_ask_ok_w)};
             end
@@ -523,6 +571,6 @@ module nanowire_bram_core
     end
 
     logic _unused_core_ok;
-    assign _unused_core_ok = &{1'b0, s3_kill_unused, s3_fill_unused};
+    assign _unused_core_ok = &{1'b0, s3_kill_unused, s3_fill_unused, sym_cfg_opt_delta};
 
 endmodule

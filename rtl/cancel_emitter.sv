@@ -14,6 +14,12 @@ module cancel_emitter (
     input  logic [31:0]        hw_cxl_seq,
     input  logic [31:0]        tcp_seq_offset,
 
+    // Options Mass-Cancel Trigger (0xC2)
+    input  logic               mass_cxl_valid,
+    input  logic [5:0]         mass_cxl_group,
+    input  logic [1:0]         mass_cxl_mask,
+    input  logic [7:0]         mass_cxl_min_delta,
+
     // Mirror TAP Event Trigger
     input  logic               tap_valid,
     input  logic [63:0]        tap_ptp_ts_ns,
@@ -45,7 +51,7 @@ module cancel_emitter (
     logic [2:0]  oe_cnt;
     logic        oe_beat;
 
-    wire oe_push_w = hw_cxl_valid && tx_laser_en && !bypass_relay_en && (oe_cnt < 3'd4);
+    wire oe_push_w = (hw_cxl_valid || mass_cxl_valid) && tx_laser_en && !bypass_relay_en && (oe_cnt < 3'd4);
     wire oe_pop_w  = m_axis_oe_tvalid && m_axis_oe_tready && (oe_beat == 1'b1);
 
     // Unused upper bits of tcp_seq_offset and hw_cxl_seq
@@ -64,8 +70,13 @@ module cancel_emitter (
             end
         end else begin
             if (oe_push_w) begin
-                oe_b0[oe_wr_ptr] <= {tcp_seq_offset[15:0], hw_cxl_seq[28:0], hw_cxl_sym[9:3], hw_cxl_side, hw_cxl_sym[2:0], 8'hC1};
-                oe_b1[oe_wr_ptr] <= hw_cxl_frame;
+                if (mass_cxl_valid) begin
+                    oe_b0[oe_wr_ptr] <= {tcp_seq_offset[15:0], 24'd0, mass_cxl_min_delta, mass_cxl_mask, mass_cxl_group, 8'hC2};
+                    oe_b1[oe_wr_ptr] <= {32'h4D415353, 16'd0, mass_cxl_min_delta, mass_cxl_mask, mass_cxl_group};
+                end else begin
+                    oe_b0[oe_wr_ptr] <= {tcp_seq_offset[15:0], hw_cxl_seq[28:0], hw_cxl_sym[9:3], hw_cxl_side, hw_cxl_sym[2:0], 8'hC1};
+                    oe_b1[oe_wr_ptr] <= hw_cxl_frame;
+                end
                 oe_wr_ptr        <= oe_wr_ptr + 2'd1;
             end
 
