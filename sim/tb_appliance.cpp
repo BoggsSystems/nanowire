@@ -200,7 +200,7 @@ public:
         axi_write(0x0020, ((uint32_t)crc << 16) | ((bank_sel & 1) << 3) | 0x1);
     }
 
-    void send_axis_3beat(uint8_t msg_type, uint8_t sym_id, uint8_t sub_type, uint8_t side,
+    void send_axis_3beat(uint8_t msg_type, uint16_t sym_id, uint8_t sub_type, uint8_t side,
                          int16_t f0, int16_t f1, int16_t f2, int16_t f3,
                          int16_t f4, int16_t f5, int16_t f6, int16_t f7) {
         uint64_t b0 = (uint64_t)msg_type | ((uint64_t)(sym_id & 7) << 8) |
@@ -209,7 +209,7 @@ public:
                       ((uint64_t)(uint16_t)f2 << 48);
         uint64_t b1 = (uint64_t)(uint16_t)f3 | ((uint64_t)(uint16_t)f4 << 16) |
                       ((uint64_t)(uint16_t)f5 << 32) | ((uint64_t)(uint16_t)f6 << 48);
-        uint64_t b2 = (uint64_t)(uint16_t)f7;
+        uint64_t b2 = (uint64_t)(uint16_t)f7 | ((uint64_t)((sym_id >> 3) & 0x7F) << 16);
 
         dut->s_axis_rx_tvalid = 1;
         dut->s_axis_rx_tdata = b0;
@@ -229,25 +229,35 @@ public:
         dut->s_axis_rx_tdata = 0;
     }
 
-    void send_md_tick(uint8_t sym_id, int16_t bid_px, int16_t bid_qty, int16_t ask_px, int16_t ask_qty,
+    void send_md_tick(uint16_t sym_id, int16_t bid_px, int16_t bid_qty, int16_t ask_px, int16_t ask_qty,
                       int16_t trade_sq, int16_t order_qty, int16_t lead_mid, int16_t liq_signed) {
         send_axis_3beat(0x01, sym_id, 0, 0, bid_px, bid_qty, ask_px, ask_qty,
                         trade_sq, order_qty, lead_mid, liq_signed);
         step_clk(12);
     }
 
-    void send_cli_new(uint8_t sym_id, uint8_t side, uint32_t order_id, int16_t price, int16_t qty) {
+    void send_cli_new(uint16_t sym_id, uint8_t side, uint32_t order_id, int16_t price, int16_t qty) {
         send_axis_3beat(0x02, sym_id, 0, side,
                         (int16_t)(order_id & 0xFFFF), (int16_t)((order_id >> 16) & 0xFFFF),
                         price, qty, 0, 0, 0, 0);
         step_clk(4);
     }
 
-    void send_exch_rpt(uint8_t sym_id, uint8_t rpt_type, uint8_t side, uint32_t order_id, int16_t fill_qty) {
+    void send_exch_rpt(uint16_t sym_id, uint8_t rpt_type, uint8_t side, uint32_t order_id, int16_t fill_qty) {
         send_axis_3beat(0x04, sym_id, rpt_type, side,
                         (int16_t)(order_id & 0xFFFF), (int16_t)((order_id >> 16) & 0xFFFF),
                         0, fill_qty, 0, 0, 0, 0);
         step_clk(4);
+    }
+
+    void provision_symbol(uint16_t slot, uint32_t sec_id, bool enabled, bool kill,
+                          uint8_t mode, uint8_t skew, int16_t max_pos) {
+        uint32_t reg_slot = (slot & 0x3FF) | ((enabled ? 1U : 0U) << 10) |
+                            ((kill ? 1U : 0U) << 11) | ((uint32_t)(mode & 3) << 12) |
+                            ((uint32_t)(skew & 0xF) << 14);
+        axi_write(0x0040, reg_slot);
+        axi_write(0x0044, (uint16_t)max_pos);
+        axi_write(0x0048, sec_id);
     }
 };
 
@@ -338,15 +348,47 @@ static bool run_7_scenarios() {
     h.step_axi(2);
     std::cout << "[PASS] Scenario 6: PTP Clock-Loss Interlock (Auto-Downgrade to RISK_FIREWALL_ONLY)\n";
 
-    // Scenario 7: Hardware Watchdog Expiry -> bypass_relay_en==1, tx_laser_en==0
+    // Scenario 7: 1,024-Symbol BRAM Isolation + SecurityID Provisioning + Per-Symbol Kill-Switch
+    h.provision_symbol(347, 42002318, true, false, 2, 0, 0);
+    h.provision_symbol(999, 999001, true, false, 2, 0, 0);
+    h.oe_frames.clear();
+    h.send_cli_new(347, 0, 4001, 5000, 10);
+    h.send_cli_new(999, 0, 4002, 6000, 10);
+    h.send_md_tick(347, 5000, 10, 5002, 10, 0, 5, 4990, 0);
+    if (h.oe_frames.size() != 1) {
+        std::cerr << "[FAIL] Scenario 7a: Expected 1 OE cancel for sym 347, got " << h.oe_frames.size() << "\n";
+        return false;
+    }
+    uint16_t oe_sym = ((h.oe_frames[0].b0 >> 8) & 0x7) | (((h.oe_frames[0].b0 >> 12) & 0x7F) << 3);
+    if (oe_sym != 347) {
+        std::cerr << "[FAIL] Scenario 7b: Expected 10-bit OE sym==347, got " << oe_sym << "\n";
+        return false;
+    }
+    h.oe_frames.clear();
+    h.send_cli_new(347, 0, 4003, 5000, 10);
+    h.provision_symbol(347, 42002318, true, true, 2, 0, 0);
+    h.step_clk(8);
+    if (h.oe_frames.size() != 1) {
+        std::cerr << "[FAIL] Scenario 7c: Per-symbol kill-switch failed to cancel slot 347\n";
+        return false;
+    }
+    h.oe_frames.clear();
+    h.send_md_tick(999, 6000, 10, 6002, 10, 0, 5, 6001, 0);
+    if (!h.oe_frames.empty()) {
+        std::cerr << "[FAIL] Scenario 7d: Slot 999 should remain unaffected by slot 347 kill\n";
+        return false;
+    }
+    std::cout << "[PASS] Scenario 7: 1,024-Symbol BRAM Isolation, SecurityID LUT & Per-Symbol Kill\n";
+
+    // Scenario 8: Hardware Watchdog Expiry -> bypass_relay_en==1, tx_laser_en==0
     h.axi_write(0x0018, 20); // short watchdog limit
     h.axi_write(0x0000, (1 << 5) | (1 << 4) | (1 << 3) | 0x2); // kick
     h.step_clk(40);
     if (h.dut->watchdog_expired_out != 1 || h.dut->bypass_relay_en != 1 || h.dut->tx_laser_en != 0) {
-        std::cerr << "[FAIL] Scenario 7: Watchdog optical bypass failed\n";
+        std::cerr << "[FAIL] Scenario 8: Watchdog optical bypass failed\n";
         return false;
     }
-    std::cout << "[PASS] Scenario 7: Hardware Watchdog Expiry -> Fail-Open Optical Bypass\n";
+    std::cout << "[PASS] Scenario 8: Hardware Watchdog Expiry -> Fail-Open Optical Bypass\n";
     return true;
 }
 
@@ -445,7 +487,7 @@ static int run_bridge_server(int port) {
                     resp << "{\"ok\":true,\"val\":" << v << "}";
                 } else if (cmd == "send_md_tick") {
                     h.send_md_tick(
-                        (uint8_t)extract_int(line, "sym"),
+                        (uint16_t)extract_int(line, "sym"),
                         (int16_t)extract_int(line, "bid_px"),
                         (int16_t)extract_int(line, "bid_qty"),
                         (int16_t)extract_int(line, "ask_px"),
@@ -457,7 +499,7 @@ static int run_bridge_server(int port) {
                     resp << "{\"ok\":true}";
                 } else if (cmd == "send_cli_new") {
                     h.send_cli_new(
-                        (uint8_t)extract_int(line, "sym"),
+                        (uint16_t)extract_int(line, "sym"),
                         (uint8_t)extract_int(line, "side"),
                         (uint32_t)extract_int(line, "order_id"),
                         (int16_t)extract_int(line, "price"),
@@ -465,7 +507,7 @@ static int run_bridge_server(int port) {
                     resp << "{\"ok\":true}";
                 } else if (cmd == "send_exch_rpt") {
                     h.send_exch_rpt(
-                        (uint8_t)extract_int(line, "sym"),
+                        (uint16_t)extract_int(line, "sym"),
                         (uint8_t)extract_int(line, "rpt_type"),
                         (uint8_t)extract_int(line, "side"),
                         (uint32_t)extract_int(line, "order_id"),
@@ -509,6 +551,6 @@ int main(int argc, char** argv) {
     if (!run_7_scenarios()) {
         return 1;
     }
-    std::cout << "ALL 7 APPLIANCE HARDWARE SCENARIOS PASSED\n";
+    std::cout << "ALL 8 APPLIANCE HARDWARE SCENARIOS PASSED\n";
     return 0;
 }

@@ -54,6 +54,16 @@ module axi_lite_csr
     output logic               cfg_bank_swap,
     output logic               hw_rollback_req,
 
+    // Synchronized 1,024-Symbol Provisioning Outputs (clk domain)
+    output logic               cfg_sym_we,
+    output logic [9:0]         cfg_sym_slot,
+    output logic [31:0]        cfg_sym_sec_id,
+    output logic               cfg_sym_enabled,
+    output logic               cfg_sym_kill,
+    output logic [1:0]         cfg_sym_mode,
+    output logic [3:0]         cfg_sym_skew_shift,
+    output logic [15:0]        cfg_sym_max_pos,
+
     // Live Hardware Status & Telemetry Inputs (clk domain)
     input  logic               st_tx_laser_en,
     input  logic               st_bypass_relay_en,
@@ -107,6 +117,14 @@ module axi_lite_csr
     logic tog_bank_swap;
     logic tog_hw_rollback;
     logic tog_tree_we;
+    logic tog_sym_we;
+
+    logic [9:0]  r_sym_slot;
+    logic        r_sym_enabled, r_sym_kill;
+    logic [1:0]  r_sym_mode;
+    logic [3:0]  r_sym_skew_shift;
+    logic [15:0] r_sym_max_pos;
+    logic [31:0] r_sym_sec_id;
 
     // 2-FF Readback Sync (clk -> s_axi_aclk)
     logic [7:0]  st_vec_m1, st_vec_m2;
@@ -188,6 +206,14 @@ module axi_lite_csr
             tog_bank_swap       <= 1'b0;
             tog_hw_rollback     <= 1'b0;
             tog_tree_we         <= 1'b0;
+            tog_sym_we          <= 1'b0;
+            r_sym_slot          <= 10'd0;
+            r_sym_enabled       <= 1'b1;
+            r_sym_kill          <= 1'b0;
+            r_sym_mode          <= 2'd2;
+            r_sym_skew_shift    <= 4'd0;
+            r_sym_max_pos       <= 16'd0;
+            r_sym_sec_id        <= 32'd0;
         end else begin
             // Write channel latching
             if (s_axi_awvalid && s_axi_awready && !wr_fire_w) begin
@@ -260,6 +286,18 @@ module axi_lite_csr
                         r_leaf3     <= signed'(wr_data_w[15:0]);
                         tog_tree_we <= ~tog_tree_we;
                     end
+                    10'h010: begin // 0x0040 REG_SYM_SLOT
+                        r_sym_slot       <= wr_data_w[9:0];
+                        r_sym_enabled    <= wr_data_w[10];
+                        r_sym_kill       <= wr_data_w[11];
+                        r_sym_mode       <= wr_data_w[13:12];
+                        r_sym_skew_shift <= wr_data_w[17:14];
+                    end
+                    10'h011: r_sym_max_pos <= wr_data_w[15:0]; // 0x0044 REG_SYM_MAX_POS
+                    10'h012: begin // 0x0048 REG_SYM_SECID_WE
+                        r_sym_sec_id <= wr_data_w;
+                        tog_sym_we   <= ~tog_sym_we;
+                    end
                     default: ;
                 endcase
             end
@@ -278,6 +316,9 @@ module axi_lite_csr
                     10'h005: s_axi_rdata <= {unsigned'(r_toxic_buy_thresh), unsigned'(r_toxic_sell_thresh)};
                     10'h006: s_axi_rdata <= r_wdog_limit;
                     10'h009: s_axi_rdata <= {20'd0, r_right_feat, r_left_feat, r_root_feat, r_tree_idx, r_bank_sel};
+                    10'h010: s_axi_rdata <= {14'd0, r_sym_skew_shift, r_sym_mode, r_sym_kill, r_sym_enabled, r_sym_slot};
+                    10'h011: s_axi_rdata <= {16'd0, r_sym_max_pos};
+                    10'h012: s_axi_rdata <= r_sym_sec_id;
                     10'h040: s_axi_rdata <= cnt_ticks_m2;  // 0x0100
                     10'h041: s_axi_rdata <= cnt_hw_cxl_m2; // 0x0104
                     10'h042: s_axi_rdata <= cnt_sh_cxl_m2; // 0x0108
@@ -318,6 +359,13 @@ module axi_lite_csr
     logic               swap_s1, swap_s2, swap_s3;
     logic               rb_s1, rb_s2, rb_s3;
     logic               twe_s1, twe_s2, twe_s3;
+    logic               sym_we_s1, sym_we_s2, sym_we_s3;
+    logic [9:0]         sym_slot_s1, sym_slot_s2;
+    logic               sym_en_s1, sym_en_s2, sym_kill_s1, sym_kill_s2;
+    logic [1:0]         sym_mode_s1, sym_mode_s2;
+    logic [3:0]         sym_skew_s1, sym_skew_s2;
+    logic [15:0]        sym_mpos_s1, sym_mpos_s2;
+    logic [31:0]        sym_sec_s1, sym_sec_s2;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -347,6 +395,14 @@ module axi_lite_csr
             swap_s1      <= 1'b0; swap_s2      <= 1'b0; swap_s3      <= 1'b0;
             rb_s1        <= 1'b0; rb_s2        <= 1'b0; rb_s3        <= 1'b0;
             twe_s1       <= 1'b0; twe_s2       <= 1'b0; twe_s3       <= 1'b0;
+            sym_we_s1    <= 1'b0; sym_we_s2    <= 1'b0; sym_we_s3    <= 1'b0;
+            sym_slot_s1  <= 10'd0; sym_slot_s2 <= 10'd0;
+            sym_en_s1    <= 1'b1; sym_en_s2   <= 1'b1;
+            sym_kill_s1  <= 1'b0; sym_kill_s2 <= 1'b0;
+            sym_mode_s1  <= 2'd2; sym_mode_s2 <= 2'd2;
+            sym_skew_s1  <= 4'd0; sym_skew_s2 <= 4'd0;
+            sym_mpos_s1  <= 16'd0; sym_mpos_s2 <= 16'd0;
+            sym_sec_s1   <= 32'd0; sym_sec_s2  <= 32'd0;
         end else begin
             op_mode_s1   <= r_op_mode;           op_mode_s2   <= op_mode_s1;
             kill_s1      <= r_kill_switch;       kill_s2      <= kill_s1;
@@ -380,6 +436,14 @@ module axi_lite_csr
             swap_s1      <= tog_bank_swap;   swap_s2      <= swap_s1;      swap_s3      <= swap_s2;
             rb_s1        <= tog_hw_rollback; rb_s2        <= rb_s1;        rb_s3        <= rb_s2;
             twe_s1       <= tog_tree_we;     twe_s2       <= twe_s1;       twe_s3       <= twe_s2;
+            sym_we_s1    <= tog_sym_we;      sym_we_s2    <= sym_we_s1;    sym_we_s3    <= sym_we_s2;
+            sym_slot_s1  <= r_sym_slot;      sym_slot_s2  <= sym_slot_s1;
+            sym_en_s1    <= r_sym_enabled;   sym_en_s2    <= sym_en_s1;
+            sym_kill_s1  <= r_sym_kill;      sym_kill_s2  <= sym_kill_s1;
+            sym_mode_s1  <= r_sym_mode;      sym_mode_s2  <= sym_mode_s1;
+            sym_skew_s1  <= r_sym_skew_shift; sym_skew_s2 <= sym_skew_s1;
+            sym_mpos_s1  <= r_sym_max_pos;   sym_mpos_s2  <= sym_mpos_s1;
+            sym_sec_s1   <= r_sym_sec_id;    sym_sec_s2   <= sym_sec_s1;
         end
     end
 
@@ -417,5 +481,13 @@ module axi_lite_csr
     assign cfg_bank_swap       = (swap_s2      ^ swap_s3);
     assign hw_rollback_req     = (rb_s2        ^ rb_s3);
     assign cfg_tree_we         = (twe_s2       ^ twe_s3);
+    assign cfg_sym_we          = (sym_we_s2    ^ sym_we_s3);
+    assign cfg_sym_slot        = sym_slot_s2;
+    assign cfg_sym_sec_id      = sym_sec_s2;
+    assign cfg_sym_enabled     = sym_en_s2;
+    assign cfg_sym_kill        = sym_kill_s2;
+    assign cfg_sym_mode        = sym_mode_s2;
+    assign cfg_sym_skew_shift  = sym_skew_s2;
+    assign cfg_sym_max_pos     = sym_mpos_s2;
 
 endmodule

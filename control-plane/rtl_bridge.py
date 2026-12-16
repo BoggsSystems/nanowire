@@ -23,6 +23,10 @@ REG_TREE_THRESH1 = 0x002C
 REG_TREE_LEAVES1 = 0x0030
 REG_TREE_LEAF3_WE = 0x0034
 
+REG_SYM_SLOT = 0x0040
+REG_SYM_MAX_POS = 0x0044
+REG_SYM_SECID_WE = 0x0048
+
 REG_CNT_TICKS = 0x0100
 REG_CNT_HW_CANCELS = 0x0104
 REG_CNT_SHADOW_CANCELS = 0x0108
@@ -129,6 +133,27 @@ class RtlAxiBridge:
 
     def rollback_bank(self) -> None:
         self.axi_write(REG_BANK_CMD, 0x4)
+
+    def provision_symbol(
+        self,
+        slot_id: int,
+        sec_id: int,
+        enabled: bool = True,
+        kill: bool = False,
+        mode: int = 2,
+        skew_shift: int = 0,
+        max_pos: int = 0,
+    ) -> None:
+        reg_slot = (
+            (int(slot_id) & 0x3FF)
+            | ((1 if enabled else 0) << 10)
+            | ((1 if kill else 0) << 11)
+            | ((int(mode) & 0x3) << 12)
+            | ((int(skew_shift) & 0xF) << 14)
+        )
+        self.axi_write(REG_SYM_SLOT, reg_slot)
+        self.axi_write(REG_SYM_MAX_POS, _u16(max_pos))
+        self.axi_write(REG_SYM_SECID_WE, _u32(sec_id))
 
     def read_telemetry(self) -> dict[str, Any]:
         status = self.axi_read(REG_STATUS)

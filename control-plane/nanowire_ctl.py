@@ -60,6 +60,20 @@ def main() -> None:
     a_sub = p_audit.add_subparsers(dest="audit_cmd", required=True)
     a_sub.add_parser("verify")
 
+    p_sym = sub.add_parser("symbols")
+    s_sub = p_sym.add_subparsers(dest="sym_cmd", required=True)
+    s_sub.add_parser("list")
+    p_sprov = s_sub.add_parser("provision")
+    p_sprov.add_argument("--slot", type=int, required=True)
+    p_sprov.add_argument("--name", required=True)
+    p_sprov.add_argument("--sec-id", type=int, required=True)
+    p_sprov.add_argument("--max-pos", type=int, default=0)
+    p_sprov.add_argument("--skew", type=int, default=0)
+    p_sprov.add_argument("--mode", type=int, default=2)
+    p_skill = s_sub.add_parser("kill")
+    p_skill.add_argument("--slot", type=int, required=True)
+    p_skill.add_argument("--state", choices=["on", "off"], default="on")
+
     args = parser.parse_args()
 
     if args.cmd == "status":
@@ -94,6 +108,30 @@ def main() -> None:
             code, out = api_call(f"{args.url}/api/risk/approve", "POST", args.token, {"proposal_id": args.proposal_id})
     elif args.cmd == "audit":
         code, out = api_call(f"{args.url}/api/audit/verify")
+    elif args.cmd == "symbols":
+        if args.sym_cmd == "list":
+            code, out = api_call(f"{args.url}/api/symbols")
+        elif args.sym_cmd == "provision":
+            code, out = api_call(
+                f"{args.url}/api/symbols/provision",
+                "POST",
+                args.token,
+                {
+                    "slot_id": args.slot,
+                    "symbol": args.name,
+                    "sec_id": args.sec_id,
+                    "max_pos": args.max_pos,
+                    "skew_shift": args.skew,
+                    "mode": args.mode,
+                },
+            )
+        else:
+            code, out = api_call(
+                f"{args.url}/api/symbols/kill",
+                "POST",
+                args.token,
+                {"slot_id": args.slot, "engaged": args.state == "on"},
+            )
     else:
         raise SystemExit(1)
 

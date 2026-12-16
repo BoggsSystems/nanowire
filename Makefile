@@ -10,14 +10,12 @@ RTL_SRCS = \
 
 APPLIANCE_SRCS = \
 	rtl/nanowire_pkg.sv \
-	rtl/lob_top.sv \
-	rtl/feature_engine.sv \
 	rtl/gbdt_inference.sv \
-	rtl/risk_gate.sv \
-	rtl/order_tracker.sv \
 	rtl/axi_lite_csr.sv \
 	rtl/wire_parser.sv \
 	rtl/cancel_emitter.sv \
+	rtl/symbol_lut.sv \
+	rtl/nanowire_bram_core.sv \
 	rtl/nanowire_appliance_top.sv
 
 .PHONY: quant sim tracker appliance parsers cosim rust control-test all clean

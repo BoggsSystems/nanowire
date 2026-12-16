@@ -8,7 +8,7 @@ module cancel_emitter (
 
     // Live Hardware Cancel Trigger
     input  logic               hw_cxl_valid,
-    input  logic [2:0]         hw_cxl_sym,
+    input  logic [9:0]         hw_cxl_sym,
     input  logic               hw_cxl_side,
     input  logic [63:0]        hw_cxl_frame,
     input  logic [31:0]        hw_cxl_seq,
@@ -17,7 +17,7 @@ module cancel_emitter (
     // Mirror TAP Event Trigger
     input  logic               tap_valid,
     input  logic [63:0]        tap_ptp_ts_ns,
-    input  logic [2:0]         tap_sym_id,
+    input  logic [9:0]         tap_sym_id,
     input  logic [3:0]         tap_event_flags, // [0]=live_cxl, [1]=shadow_cxl, [2]=rollback, [3]=race_absorbed
     input  logic               tap_bank_epoch,
     input  logic signed [15:0] tap_ml_score,
@@ -48,9 +48,9 @@ module cancel_emitter (
     wire oe_push_w = hw_cxl_valid && tx_laser_en && !bypass_relay_en && (oe_cnt < 3'd4);
     wire oe_pop_w  = m_axis_oe_tvalid && m_axis_oe_tready && (oe_beat == 1'b1);
 
-    // Unused upper bits of tcp_seq_offset
+    // Unused upper bits of tcp_seq_offset and hw_cxl_seq
     logic _unused_ok;
-    assign _unused_ok = &{1'b0, tcp_seq_offset[31:16]};
+    assign _unused_ok = &{1'b0, tcp_seq_offset[31:16], hw_cxl_seq[31:29]};
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -64,7 +64,7 @@ module cancel_emitter (
             end
         end else begin
             if (oe_push_w) begin
-                oe_b0[oe_wr_ptr] <= {tcp_seq_offset[15:0], hw_cxl_seq, 4'd0, hw_cxl_side, hw_cxl_sym, 8'hC1};
+                oe_b0[oe_wr_ptr] <= {tcp_seq_offset[15:0], hw_cxl_seq[28:0], hw_cxl_sym[9:3], hw_cxl_side, hw_cxl_sym[2:0], 8'hC1};
                 oe_b1[oe_wr_ptr] <= hw_cxl_frame;
                 oe_wr_ptr        <= oe_wr_ptr + 2'd1;
             end
@@ -115,8 +115,8 @@ module cancel_emitter (
         end else begin
             if (tap_push_w) begin
                 tap_b0[tap_wr_ptr] <= tap_ptp_ts_ns;
-                tap_b1[tap_wr_ptr] <= {unsigned'(tap_cur_pos), unsigned'(tap_ml_score), 16'd0, 8'd0,
-                                       tap_bank_epoch, tap_event_flags, tap_sym_id};
+                tap_b1[tap_wr_ptr] <= {16'd0, unsigned'(tap_cur_pos), unsigned'(tap_ml_score), 1'b0,
+                                       tap_sym_id[9:3], tap_bank_epoch, tap_event_flags, tap_sym_id[2:0]};
                 tap_wr_ptr         <= tap_wr_ptr + 2'd1;
             end
 

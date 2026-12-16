@@ -145,21 +145,42 @@ def main() -> int:
                 assert (reg_val & 0xFFFF) == 250, f"Expected RTL max_pos=250, got {reg_val & 0xFFFF}"
                 print("[PASS] Co-Sim 6: 4-Eyes Risk Approval Updated Live RTL REG_MAX_POS_COLLAR=250")
 
-                # 7. Kill-Switch -> RTL tx_laser_en == False
+                # 8. Provision slot 347 (ESZ6) in 1,024-symbol BRAM core & test per-symbol Kill-Switch
+                code, raw = http_req(
+                    base, "POST", "/api/symbols/provision", token="tok-it-ops",
+                    body={"slot_id": 347, "symbol": "ESZ6", "sec_id": 42002318, "mode": 2},
+                )
+                assert code == 200
+                bridge.send_cli_new(347, 0, 7001, 5000, 10)
+                code, _ = http_req(
+                    base, "POST", "/api/symbols/kill", token="tok-risk-1",
+                    body={"slot_id": 347, "engaged": True},
+                )
+                assert code == 200
+                fr347 = bridge.drain_frames()
+                assert len(fr347["oe_frames"]) == 1, f"Expected 1 OE cancel for slot 347 kill, got {fr347}"
+                b0 = fr347["oe_frames"][0]["b0"]
+                oe_sym = ((b0 >> 8) & 0x7) | (((b0 >> 12) & 0x7F) << 3)
+                assert oe_sym == 347, f"Expected sym=347, got {oe_sym}"
+                code, raw = http_req(base, "GET", "/api/symbols", token="tok-it-ops")
+                assert code == 200 and json.loads(raw)["capacity"] == 1024
+                print("[PASS] Co-Sim 8: 1,024-Symbol Provisioning & Per-Symbol Kill-Switch (ESZ6 slot 347)")
+
+                # 9. Kill-Switch -> RTL tx_laser_en == False
                 code, _ = http_req(base, "POST", "/api/kill-switch", token="tok-risk-1", body={"engaged": True})
                 assert code == 200
                 code, raw = http_req(base, "GET", "/api/status", token="tok-it-ops")
                 assert json.loads(raw)["tx_laser_en"] is False
-                print("[PASS] Co-Sim 7: Kill-Switch Immediately Disabled Live RTL TX Laser")
+                print("[PASS] Co-Sim 9: Global Kill-Switch Immediately Disabled Live RTL TX Laser")
 
-                # 8. Rollback + Audit Chain Integrity
+                # 10. Rollback + Audit Chain Integrity
                 code, raw = http_req(base, "POST", "/api/model/rollback", token="tok-quant", body={})
                 assert code == 200
                 assert json.loads(raw)["active_bank"] == 0
                 code, raw = http_req(base, "GET", "/api/audit/verify", token="tok-it-ops")
                 assert code == 200 and json.loads(raw)["valid"] is True
-                print("[PASS] Co-Sim 8: 1-Cycle RTL Rollback & SHA-256 Audit Chain Verified")
-                print("ALL 8 CONTROL-PLANE <-> RTL CO-SIMULATION TESTS PASSED")
+                print("[PASS] Co-Sim 10: 1-Cycle RTL Rollback & SHA-256 Audit Chain Verified")
+                print("ALL 10 CONTROL-PLANE <-> RTL CO-SIMULATION TESTS PASSED")
             finally:
                 srv.shutdown()
                 srv.server_close()

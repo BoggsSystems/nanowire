@@ -88,6 +88,15 @@ module nanowire_appliance_top
     logic               cfg_bank_swap;
     logic               hw_rollback_req;
 
+    logic               cfg_sym_we;
+    logic [9:0]         cfg_sym_slot;
+    logic [31:0]        cfg_sym_sec_id;
+    logic               cfg_sym_enabled;
+    logic               cfg_sym_kill;
+    logic [1:0]         cfg_sym_mode;
+    logic [3:0]         cfg_sym_skew_shift;
+    logic [15:0]        cfg_sym_max_pos;
+
     // -------------------------------------------------------------------------
     // Safety Interlocks: PTP Clock-Lock, Watchdog & Optical Bypass
     // -------------------------------------------------------------------------
@@ -132,7 +141,7 @@ module nanowire_appliance_top
 
     logic        active_bank_r;
     logic        bank_armed_r [2];
-    logic        swap_rejected_any_w;
+    logic        core_swap_rejected_w;
 
     // -------------------------------------------------------------------------
     // AXI4-Lite CSR Slave Instance
@@ -181,13 +190,21 @@ module nanowire_appliance_top
         .cfg_bank_crc          (cfg_bank_crc),
         .cfg_bank_swap         (cfg_bank_swap),
         .hw_rollback_req       (hw_rollback_req),
+        .cfg_sym_we            (cfg_sym_we),
+        .cfg_sym_slot          (cfg_sym_slot),
+        .cfg_sym_sec_id        (cfg_sym_sec_id),
+        .cfg_sym_enabled       (cfg_sym_enabled),
+        .cfg_sym_kill          (cfg_sym_kill),
+        .cfg_sym_mode          (cfg_sym_mode),
+        .cfg_sym_skew_shift    (cfg_sym_skew_shift),
+        .cfg_sym_max_pos       (cfg_sym_max_pos),
 
         .st_tx_laser_en        (tx_laser_en),
         .st_bypass_relay_en    (bypass_relay_en),
         .st_active_bank        (active_bank_r),
         .st_ptp_locked         (ptp_locked),
         .st_watchdog_expired   (watchdog_expired),
-        .st_swap_rejected      (swap_rejected_any_w),
+        .st_swap_rejected      (core_swap_rejected_w),
         .st_effective_op_mode  (effective_op_mode_out),
         .cnt_ticks             (cnt_ticks),
         .cnt_hw_cancels        (cnt_hw_cancels),
@@ -197,9 +214,9 @@ module nanowire_appliance_top
     );
 
     // -------------------------------------------------------------------------
-    // AXI-Stream Wire Parser Instance
+    // AXI-Stream Wire Parser Instance (10-bit symbol_id)
     // -------------------------------------------------------------------------
-    logic [2:0]         wp_sym_id;
+    logic [9:0]         wp_sym_id;
     logic [63:0]        wp_ptp_ts_ns;
     logic               wp_md_valid;
     logic signed [15:0] wp_bid_px, wp_bid_qty, wp_ask_px, wp_ask_qty;
@@ -245,294 +262,120 @@ module nanowire_appliance_top
     );
 
     // -------------------------------------------------------------------------
-    // 8 Parallel Symbol Lanes (LOB -> Features -> GBDT -> Risk Gate <-> Tracker)
+    // 1,024-Symbol SecurityID LUT & Per-Symbol Config BRAM
     // -------------------------------------------------------------------------
-    logic [7:0]         lane_swap_rejected;
-    logic [7:0]         lane_hw_cxl_valid;
-    logic [7:0]         lane_hw_cxl_side;
-    logic [63:0]        lane_hw_cxl_frame [8];
-    logic [31:0]        lane_hw_cxl_seq [8];
-    logic [31:0]        lane_tcp_seq_offset [8];
-    logic [7:0]         lane_absorb_cxl_rej;
-    logic [7:0]         lane_shadow_cxl;
-    logic [7:0]         lane_rollback_evt;
-    logic [7:0]         lane_bank_epoch;
-    logic signed [15:0] lane_ml_score [8];
-    logic signed [15:0] lane_cur_pos [8];
+    logic [9:0]  sym_cfg_rd_id;
+    logic        sym_cfg_enabled, sym_cfg_kill;
+    logic [1:0]  sym_cfg_mode;
+    logic [3:0]  sym_cfg_skew_shift;
+    logic [15:0] sym_cfg_max_pos;
+    logic        lut_hit_unused;
+    logic [9:0]  lut_sym_unused;
 
-    // Unused per-lane diagnostic signals
-    logic [7:0]         lane_unused_tx_valid;
-    logic [7:0]         lane_unused_bid_qv, lane_unused_ask_qv;
-    logic signed [15:0] lane_unused_bid_qpx [8], lane_unused_ask_qpx [8];
-    logic [4:0]         lane_unused_rmask [8];
-    logic signed [15:0] lane_unused_rg_pos [8];
-    logic [7:0]         lane_unused_rg_laser;
-    logic [7:0]         lane_unused_cli_notify, lane_unused_fwd;
-    logic [1:0]         lane_unused_bst [8], lane_unused_ast [8];
-    logic signed [15:0] lane_unused_blq [8], lane_unused_alq [8];
-    logic [15:0]        lane_unused_rcnt [8];
-
-    generate
-        for (genvar s = 0; s < 8; s++) begin : gen_sym_lane
-            wire sym_md_v     = wp_md_valid       && (wp_sym_id == 3'(s));
-            wire sym_cnew_v   = wp_cli_new_valid  && (wp_sym_id == 3'(s));
-            wire sym_ccxl_v   = wp_cli_cxl_valid  && (wp_sym_id == 3'(s));
-            wire sym_exch_v   = wp_exch_rpt_valid && (wp_sym_id == 3'(s));
-
-            logic               s1_valid;
-            logic signed [15:0] s1_bid_px, s1_bid_qty, s1_ask_px, s1_ask_qty;
-            logic signed [15:0] s1_mid_px, s1_mid_delta, s1_trade_sq, s1_order_qty;
-            logic               s1_kill_switch;
-            logic [1:0]         s1_sim_fill;
-            logic signed [15:0] s1_lead_mid, s1_liq_signed;
-
-            logic               s2_valid;
-            logic signed [15:0] s2_f0, s2_f1, s2_f2, s2_f3, s2_f4, s2_f5;
-            logic signed [15:0] s2_bid_px, s2_ask_px, s2_mid_px, s2_order_qty;
-            logic               s2_kill_switch;
-            logic [1:0]         s2_sim_fill;
-
-            logic               s3_valid;
-            logic signed [15:0] s3_ml_score, s3_bid_px, s3_ask_px, s3_mid_px, s3_order_qty;
-            logic               s3_kill_switch;
-            logic [1:0]         s3_sim_fill;
-            logic               s3_bank_epoch, s3_rollback_event;
-
-            logic               rg_cxl_bid, rg_cxl_ask;
-            logic               rg_sh_cxl_bid, rg_sh_cxl_ask;
-
-            lob_top u_lob (
-                .clk              (clk),
-                .rst_n            (rst_n),
-                .tick_valid       (sym_md_v),
-                .bid_px           (wp_bid_px),
-                .bid_qty          (wp_bid_qty),
-                .ask_px           (wp_ask_px),
-                .ask_qty          (wp_ask_qty),
-                .trade_signed_qty (wp_trade_sq),
-                .order_qty_in     (wp_order_qty),
-                .kill_switch_in   (eff_kill_switch),
-                .sim_fill_in      (2'd0),
-                .lead_mid_in      (wp_lead_mid),
-                .liq_signed_in    (wp_liq_signed),
-                .s1_valid         (s1_valid),
-                .s1_bid_px        (s1_bid_px),
-                .s1_bid_qty       (s1_bid_qty),
-                .s1_ask_px        (s1_ask_px),
-                .s1_ask_qty       (s1_ask_qty),
-                .s1_mid_px        (s1_mid_px),
-                .s1_mid_delta     (s1_mid_delta),
-                .s1_trade_sq      (s1_trade_sq),
-                .s1_order_qty     (s1_order_qty),
-                .s1_kill_switch   (s1_kill_switch),
-                .s1_sim_fill      (s1_sim_fill),
-                .s1_lead_mid      (s1_lead_mid),
-                .s1_liq_signed    (s1_liq_signed)
-            );
-
-            feature_engine u_feat (
-                .clk               (clk),
-                .rst_n             (rst_n),
-                .s1_valid          (s1_valid),
-                .s1_bid_px         (s1_bid_px),
-                .s1_bid_qty        (s1_bid_qty),
-                .s1_ask_px         (s1_ask_px),
-                .s1_ask_qty        (s1_ask_qty),
-                .s1_mid_px         (s1_mid_px),
-                .s1_mid_delta      (s1_mid_delta),
-                .s1_trade_sq       (s1_trade_sq),
-                .s1_order_qty      (s1_order_qty),
-                .s1_kill_switch    (s1_kill_switch),
-                .s1_sim_fill       (s1_sim_fill),
-                .s1_lead_mid       (s1_lead_mid),
-                .s1_liq_signed     (s1_liq_signed),
-                .s2_valid          (s2_valid),
-                .s2_f0_spread      (s2_f0),
-                .s2_f1_imbalance   (s2_f1),
-                .s2_f2_ofi         (s2_f2),
-                .s2_f3_vol         (s2_f3),
-                .s2_f4_lead_delta  (s2_f4),
-                .s2_f5_liq_impulse (s2_f5),
-                .s2_bid_px         (s2_bid_px),
-                .s2_ask_px         (s2_ask_px),
-                .s2_mid_px         (s2_mid_px),
-                .s2_order_qty      (s2_order_qty),
-                .s2_kill_switch    (s2_kill_switch),
-                .s2_sim_fill       (s2_sim_fill)
-            );
-
-            gbdt_inference u_gbdt (
-                .clk               (clk),
-                .rst_n             (rst_n),
-                .cfg_tree_we       (cfg_tree_we),
-                .cfg_bank_sel      (cfg_bank_sel),
-                .cfg_tree_idx      (cfg_tree_idx),
-                .cfg_tree_data     (cfg_tree_data),
-                .cfg_bank_commit   (cfg_bank_commit),
-                .cfg_bank_crc      (cfg_bank_crc),
-                .cfg_bank_swap     (cfg_bank_swap),
-                .hw_rollback_req   (hw_rollback_req),
-                .s2_valid          (s2_valid),
-                .s2_f0_spread      (s2_f0),
-                .s2_f1_imbalance   (s2_f1),
-                .s2_f2_ofi         (s2_f2),
-                .s2_f3_vol         (s2_f3),
-                .s2_f4_lead_delta  (s2_f4),
-                .s2_f5_liq_impulse (s2_f5),
-                .s2_bid_px         (s2_bid_px),
-                .s2_ask_px         (s2_ask_px),
-                .s2_mid_px         (s2_mid_px),
-                .s2_order_qty      (s2_order_qty),
-                .s2_kill_switch    (s2_kill_switch),
-                .s2_sim_fill       (s2_sim_fill),
-                .s3_valid          (s3_valid),
-                .s3_ml_score       (s3_ml_score),
-                .s3_bid_px         (s3_bid_px),
-                .s3_ask_px         (s3_ask_px),
-                .s3_mid_px         (s3_mid_px),
-                .s3_order_qty      (s3_order_qty),
-                .s3_kill_switch    (s3_kill_switch),
-                .s3_sim_fill       (s3_sim_fill),
-                .s3_bank_epoch     (s3_bank_epoch),
-                .s3_rollback_event (s3_rollback_event),
-                .swap_rejected     (lane_swap_rejected[s])
-            );
-
-            risk_gate #(.USE_EXT_POS(1'b1)) u_risk (
-                .clk                   (clk),
-                .rst_n                 (rst_n),
-                .cfg_max_notional      (cfg_max_notional),
-                .cfg_max_pos           (cfg_max_pos),
-                .cfg_max_collar        (cfg_max_collar),
-                .cfg_max_rate          (cfg_max_rate),
-                .cfg_skew_shift        (cfg_skew_shift),
-                .cfg_toxic_sell_thresh (cfg_toxic_sell_thresh),
-                .cfg_toxic_buy_thresh  (cfg_toxic_buy_thresh),
-                .cfg_op_mode           (rg_op_mode),
-                .s3_valid              (s3_valid),
-                .s3_ml_score           (s3_ml_score),
-                .s3_bid_px             (s3_bid_px),
-                .s3_ask_px             (s3_ask_px),
-                .s3_mid_px             (s3_mid_px),
-                .s3_order_qty          (s3_order_qty),
-                .s3_kill_switch        (s3_kill_switch),
-                .s3_sim_fill           (s3_sim_fill),
-                .s3_bank_epoch         (s3_bank_epoch),
-                .s3_rollback_event     (s3_rollback_event),
-                .ext_pos_in            (lane_cur_pos[s]),
-                .tx_valid              (lane_unused_tx_valid[s]),
-                .tx_ml_score           (lane_ml_score[s]),
-                .bid_quote_px          (lane_unused_bid_qpx[s]),
-                .ask_quote_px          (lane_unused_ask_qpx[s]),
-                .bid_quote_valid       (lane_unused_bid_qv[s]),
-                .ask_quote_valid       (lane_unused_ask_qv[s]),
-                .cancel_bid            (rg_cxl_bid),
-                .cancel_ask            (rg_cxl_ask),
-                .risk_reject_mask      (lane_unused_rmask[s]),
-                .cur_pos_out           (lane_unused_rg_pos[s]),
-                .tx_bank_epoch         (lane_bank_epoch[s]),
-                .tx_rollback_event     (lane_rollback_evt[s]),
-                .tx_laser_en           (lane_unused_rg_laser[s]),
-                .shadow_cancel_bid     (rg_sh_cxl_bid),
-                .shadow_cancel_ask     (rg_sh_cxl_ask)
-            );
-
-            order_tracker u_tracker (
-                .clk                (clk),
-                .rst_n              (rst_n),
-                .session_reset      (session_reset),
-                .cli_new_valid      (sym_cnew_v),
-                .cli_new_side       (wp_cli_side),
-                .cli_new_order_id   (wp_cli_order_id),
-                .cli_new_price      (wp_cli_price),
-                .cli_new_qty        (wp_cli_qty),
-                .cli_cxl_valid      (sym_ccxl_v),
-                .cli_cxl_side       (wp_cli_side),
-                .cli_cxl_order_id   (wp_cli_order_id),
-                .exch_rpt_valid     (sym_exch_v),
-                .exch_rpt_type      (wp_exch_rpt_type),
-                .exch_rpt_side      (wp_exch_rpt_side),
-                .exch_rpt_order_id  (wp_exch_rpt_order_id),
-                .exch_rpt_fill_qty  (wp_exch_rpt_fill_qty),
-                .shield_cancel_bid  (rg_cxl_bid),
-                .shield_cancel_ask  (rg_cxl_ask),
-                .tx_hw_cxl_valid    (lane_hw_cxl_valid[s]),
-                .tx_hw_cxl_side     (lane_hw_cxl_side[s]),
-                .tx_hw_cxl_frame    (lane_hw_cxl_frame[s]),
-                .tx_hw_cxl_seq      (lane_hw_cxl_seq[s]),
-                .tcp_seq_offset     (lane_tcp_seq_offset[s]),
-                .cli_notify_valid   (lane_unused_cli_notify[s]),
-                .absorb_cxl_rej     (lane_absorb_cxl_rej[s]),
-                .forward_to_client  (lane_unused_fwd[s]),
-                .cur_pos            (lane_cur_pos[s]),
-                .bid_state          (lane_unused_bst[s]),
-                .ask_state          (lane_unused_ast[s]),
-                .bid_leaves_qty     (lane_unused_blq[s]),
-                .ask_leaves_qty     (lane_unused_alq[s]),
-                .race_absorbed_cnt  (lane_unused_rcnt[s])
-            );
-
-            assign lane_shadow_cxl[s] = (rg_sh_cxl_bid || rg_sh_cxl_ask);
-        end
-    endgenerate
+    symbol_lut u_sym_lut (
+        .clk                (clk),
+        .rst_n              (rst_n),
+        .cfg_sym_we         (cfg_sym_we),
+        .cfg_sym_slot       (cfg_sym_slot),
+        .cfg_sym_sec_id     (cfg_sym_sec_id),
+        .cfg_sym_enabled    (cfg_sym_enabled),
+        .cfg_sym_kill       (cfg_sym_kill),
+        .cfg_sym_mode       (cfg_sym_mode),
+        .cfg_sym_skew_shift (cfg_sym_skew_shift),
+        .cfg_sym_max_pos    (cfg_sym_max_pos),
+        .lookup_req         (1'b0),
+        .lookup_sec_id      (32'd0),
+        .lookup_hit         (lut_hit_unused),
+        .lookup_sym_id      (lut_sym_unused),
+        .rd_sym_id          (sym_cfg_rd_id),
+        .rd_sym_enabled     (sym_cfg_enabled),
+        .rd_sym_kill        (sym_cfg_kill),
+        .rd_sym_mode        (sym_cfg_mode),
+        .rd_sym_skew_shift  (sym_cfg_skew_shift),
+        .rd_sym_max_pos     (sym_cfg_max_pos)
+    );
 
     // -------------------------------------------------------------------------
-    // Lane Arbitration & Telemetry Aggregation
+    // Shared 1,024-Symbol BRAM Pipeline Core
     // -------------------------------------------------------------------------
-    logic               arb_cxl_valid;
-    logic [2:0]         arb_cxl_sym;
-    logic               arb_cxl_side;
-    logic [63:0]        arb_cxl_frame;
-    logic [31:0]        arb_cxl_seq;
-    logic [31:0]        arb_tcp_off;
+    logic               core_hw_cxl_valid, core_hw_cxl_side;
+    logic [9:0]         core_hw_cxl_sym;
+    logic [63:0]        core_hw_cxl_frame;
+    logic [31:0]        core_hw_cxl_seq, core_tcp_seq_offset;
+    logic               core_absorb_cxl_rej, core_shadow_cxl_evt, core_rollback_evt;
+    logic [9:0]         core_evt_sym;
+    logic signed [15:0] core_evt_ml_score, core_evt_cur_pos;
+    logic               core_evt_bank_epoch;
 
-    logic               arb_tap_valid;
-    logic [2:0]         arb_tap_sym;
-    logic [3:0]         arb_tap_flags;
-    logic               arb_tap_epoch;
-    logic signed [15:0] arb_tap_score;
-    logic signed [15:0] arb_tap_pos;
+    nanowire_bram_core u_core (
+        .clk                   (clk),
+        .rst_n                 (rst_n),
+        .session_reset         (session_reset),
+        .global_op_mode        (rg_op_mode),
+        .global_kill_switch    (eff_kill_switch),
+        .cfg_max_notional      (cfg_max_notional),
+        .cfg_max_pos           (cfg_max_pos),
+        .cfg_max_collar        (cfg_max_collar),
+        .cfg_max_rate          (cfg_max_rate),
+        .cfg_skew_shift        (cfg_skew_shift),
+        .cfg_toxic_sell_thresh (cfg_toxic_sell_thresh),
+        .cfg_toxic_buy_thresh  (cfg_toxic_buy_thresh),
+        .cfg_tree_we           (cfg_tree_we),
+        .cfg_bank_sel          (cfg_bank_sel),
+        .cfg_tree_idx          (cfg_tree_idx),
+        .cfg_tree_data         (cfg_tree_data),
+        .cfg_bank_commit       (cfg_bank_commit),
+        .cfg_bank_crc          (cfg_bank_crc),
+        .cfg_bank_swap         (cfg_bank_swap),
+        .hw_rollback_req       (hw_rollback_req),
+        .cfg_sym_we            (cfg_sym_we),
+        .cfg_sym_slot          (cfg_sym_slot),
+        .cfg_sym_kill          (cfg_sym_kill),
+        .sym_cfg_rd_id         (sym_cfg_rd_id),
+        .sym_cfg_enabled       (sym_cfg_enabled),
+        .sym_cfg_kill          (sym_cfg_kill),
+        .sym_cfg_mode          (sym_cfg_mode),
+        .sym_cfg_skew_shift    (sym_cfg_skew_shift),
+        .sym_cfg_max_pos       (sym_cfg_max_pos),
+        .md_valid              (wp_md_valid),
+        .md_sym_id             (wp_sym_id),
+        .md_bid_px             (wp_bid_px),
+        .md_bid_qty            (wp_bid_qty),
+        .md_ask_px             (wp_ask_px),
+        .md_ask_qty            (wp_ask_qty),
+        .md_trade_sq           (wp_trade_sq),
+        .md_order_qty          (wp_order_qty),
+        .md_lead_mid           (wp_lead_mid),
+        .md_liq_signed         (wp_liq_signed),
+        .ord_sym_id            (wp_sym_id),
+        .cli_new_valid         (wp_cli_new_valid),
+        .cli_cxl_valid         (wp_cli_cxl_valid),
+        .cli_side              (wp_cli_side),
+        .cli_order_id          (wp_cli_order_id),
+        .cli_price             (wp_cli_price),
+        .cli_qty               (wp_cli_qty),
+        .exch_rpt_valid        (wp_exch_rpt_valid),
+        .exch_rpt_type         (wp_exch_rpt_type),
+        .exch_rpt_side         (wp_exch_rpt_side),
+        .exch_rpt_order_id     (wp_exch_rpt_order_id),
+        .exch_rpt_fill_qty     (wp_exch_rpt_fill_qty),
+        .tx_hw_cxl_valid       (core_hw_cxl_valid),
+        .tx_hw_cxl_sym         (core_hw_cxl_sym),
+        .tx_hw_cxl_side        (core_hw_cxl_side),
+        .tx_hw_cxl_frame       (core_hw_cxl_frame),
+        .tx_hw_cxl_seq         (core_hw_cxl_seq),
+        .tcp_seq_offset        (core_tcp_seq_offset),
+        .absorb_cxl_rej        (core_absorb_cxl_rej),
+        .shadow_cxl_evt        (core_shadow_cxl_evt),
+        .rollback_evt          (core_rollback_evt),
+        .evt_sym               (core_evt_sym),
+        .evt_ml_score          (core_evt_ml_score),
+        .evt_cur_pos           (core_evt_cur_pos),
+        .evt_bank_epoch        (core_evt_bank_epoch),
+        .swap_rejected         (core_swap_rejected_w)
+    );
 
-    always_comb begin
-        arb_cxl_valid = 1'b0;
-        arb_cxl_sym   = 3'd0;
-        arb_cxl_side  = 1'b0;
-        arb_cxl_frame = 64'd0;
-        arb_cxl_seq   = 32'd0;
-        arb_tcp_off   = 32'd0;
-        for (int i = 0; i < 8; i++) begin
-            if (!arb_cxl_valid && lane_hw_cxl_valid[i]) begin
-                arb_cxl_valid = 1'b1;
-                arb_cxl_sym   = 3'(i);
-                arb_cxl_side  = lane_hw_cxl_side[i];
-                arb_cxl_frame = lane_hw_cxl_frame[i];
-                arb_cxl_seq   = lane_hw_cxl_seq[i];
-                arb_tcp_off   = lane_tcp_seq_offset[i];
-            end
-        end
-
-        arb_tap_valid = 1'b0;
-        arb_tap_sym   = 3'd0;
-        arb_tap_flags = 4'd0;
-        arb_tap_epoch = active_bank_r;
-        arb_tap_score = 16'sd0;
-        arb_tap_pos   = 16'sd0;
-        for (int i = 0; i < 8; i++) begin
-            logic [3:0] fl;
-            fl = {lane_absorb_cxl_rej[i], lane_rollback_evt[i], lane_shadow_cxl[i], lane_hw_cxl_valid[i]};
-            if (!arb_tap_valid && (fl != 4'd0)) begin
-                arb_tap_valid = 1'b1;
-                arb_tap_sym   = 3'(i);
-                arb_tap_flags = fl;
-                arb_tap_epoch = lane_bank_epoch[i];
-                arb_tap_score = lane_ml_score[i];
-                arb_tap_pos   = lane_cur_pos[i];
-            end
-        end
-    end
-
-    assign swap_rejected_any_w = |lane_swap_rejected;
-    assign active_bank_out     = active_bank_r;
+    assign active_bank_out = active_bank_r;
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -549,17 +392,16 @@ module nanowire_appliance_top
                 cnt_ticks      <= cnt_ticks + 32'd1;
                 last_ptp_ts_ns <= wp_ptp_ts_ns;
             end
-            if (arb_cxl_valid && tx_laser_en && !bypass_relay_en) begin
+            if (core_hw_cxl_valid && tx_laser_en && !bypass_relay_en) begin
                 cnt_hw_cancels <= cnt_hw_cancels + 32'd1;
             end
-            if (|lane_shadow_cxl) begin
+            if (core_shadow_cxl_evt) begin
                 cnt_shadow_cancels <= cnt_shadow_cancels + 32'd1;
             end
-            if (|lane_absorb_cxl_rej) begin
+            if (core_absorb_cxl_rej) begin
                 cnt_races_absorbed <= cnt_races_absorbed + 32'd1;
             end
 
-            // Mirror bank arming/swap state for instant CSR readback
             if (cfg_bank_commit) begin
                 bank_armed_r[cfg_bank_sel] <= 1'b1;
             end
@@ -574,24 +416,26 @@ module nanowire_appliance_top
     // -------------------------------------------------------------------------
     // AXI-Stream Cancel Emitter & Compliance Mirror TAP
     // -------------------------------------------------------------------------
+    wire [3:0] tap_flags_w = {core_absorb_cxl_rej, core_rollback_evt, core_shadow_cxl_evt, core_hw_cxl_valid};
+
     cancel_emitter u_emitter (
         .clk               (clk),
         .rst_n             (rst_n),
         .tx_laser_en       (tx_laser_en),
         .bypass_relay_en   (bypass_relay_en),
-        .hw_cxl_valid      (arb_cxl_valid),
-        .hw_cxl_sym        (arb_cxl_sym),
-        .hw_cxl_side       (arb_cxl_side),
-        .hw_cxl_frame      (arb_cxl_frame),
-        .hw_cxl_seq        (arb_cxl_seq),
-        .tcp_seq_offset    (arb_tcp_off),
-        .tap_valid         (arb_tap_valid),
+        .hw_cxl_valid      (core_hw_cxl_valid),
+        .hw_cxl_sym        (core_hw_cxl_sym),
+        .hw_cxl_side       (core_hw_cxl_side),
+        .hw_cxl_frame      (core_hw_cxl_frame),
+        .hw_cxl_seq        (core_hw_cxl_seq),
+        .tcp_seq_offset    (core_tcp_seq_offset),
+        .tap_valid         (tap_flags_w != 4'd0),
         .tap_ptp_ts_ns     (ptp_ts_ns),
-        .tap_sym_id        (arb_tap_sym),
-        .tap_event_flags   (arb_tap_flags),
-        .tap_bank_epoch    (arb_tap_epoch),
-        .tap_ml_score      (arb_tap_score),
-        .tap_cur_pos       (arb_tap_pos),
+        .tap_sym_id        (core_evt_sym),
+        .tap_event_flags   (tap_flags_w),
+        .tap_bank_epoch    (core_evt_bank_epoch),
+        .tap_ml_score      (core_evt_ml_score),
+        .tap_cur_pos       (core_evt_cur_pos),
         .m_axis_oe_tdata   (m_axis_oe_tdata),
         .m_axis_oe_tvalid  (m_axis_oe_tvalid),
         .m_axis_oe_tready  (m_axis_oe_tready),
@@ -602,12 +446,8 @@ module nanowire_appliance_top
         .m_axis_tap_tlast  (m_axis_tap_tlast)
     );
 
-    // Unused helper signals lint suppression
     logic _unused_top_ok;
-    assign _unused_top_ok = &{1'b0, wp_ptp_ts_ns[0], lane_unused_tx_valid,
-                              lane_unused_bid_qv, lane_unused_ask_qv,
-                              lane_unused_rg_laser, lane_unused_cli_notify,
-                              lane_unused_fwd, cfg_bank_crc[0]};
+    assign _unused_top_ok = &{1'b0, wp_ptp_ts_ns[0], cfg_bank_crc[0], lut_hit_unused, lut_sym_unused};
 
     // -------------------------------------------------------------------------
     // Inline Formal / SVA Hardware Safety Proofs

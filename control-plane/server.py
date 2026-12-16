@@ -84,6 +84,19 @@ class ControlPlaneState:
         self.risk: dict[str, Any] = dict(self.spec["risk"])
         self.pending_proposals: dict[str, dict[str, Any]] = {}
         self.proposal_seq: int = 0
+        self.symbols: dict[int, dict[str, Any]] = {}
+        for idx, sym_cfg in enumerate(self.cfg.get("symbols", [])):
+            slot_id = int(sym_cfg.get("slot_id", idx))
+            self.symbols[slot_id] = {
+                "slot_id": slot_id,
+                "symbol": sym_cfg["symbol"],
+                "sec_id": int(sym_cfg.get("sec_id", slot_id)),
+                "enabled": bool(sym_cfg.get("enabled", True)),
+                "kill": False,
+                "mode": int(sym_cfg.get("mode", 2)),
+                "skew_shift": int(sym_cfg.get("skew_shift", 0)),
+                "max_pos": int(sym_cfg.get("max_pos", 0)),
+            }
         self.audit_count: int = 0
         self.last_hash: str = "0" * 64
         if self.audit_path.exists():
@@ -97,6 +110,11 @@ class ControlPlaneState:
             self.rtl_bridge.set_ctrl(OP_MODES[self.op_mode], self.kill_switch)
             self.rtl_bridge.apply_risk(self.risk)
             self.rtl_bridge.stage_bank(0, self.banks[0], compute_bank_crc16(self.banks[0]))
+            for s_rec in self.symbols.values():
+                self.rtl_bridge.provision_symbol(
+                    s_rec["slot_id"], s_rec["sec_id"], s_rec["enabled"],
+                    s_rec["kill"], s_rec["mode"], s_rec["skew_shift"], s_rec["max_pos"],
+                )
 
         self.record_audit("SYSTEM", "INIT", {"appliance_id": self.cfg["appliance_id"], "op_mode": self.op_mode, "rtl_attached": self.rtl_bridge is not None})
 
@@ -229,6 +247,12 @@ def make_handler(state: ControlPlaneState):
                 with state.lock:
                     snap = state.status_snapshot()
                 self._send_json(200, snap)
+                return
+
+            if self.path == "/api/symbols":
+                with state.lock:
+                    syms = [state.symbols[k] for k in sorted(state.symbols)]
+                self._send_json(200, {"capacity": 1024, "provisioned": len(syms), "symbols": syms})
                 return
 
             if self.path == "/api/audit/verify":
@@ -413,6 +437,56 @@ def make_handler(state: ControlPlaneState):
                         state.rtl_bridge.apply_risk(state.risk)
                     state.record_audit(user, "RISK_APPROVED_4EYES", {"proposal_id": pid, "updates": prop["updates"]})
                     self._send_json(200, {"status": "COMMITTED", "proposal_id": pid, "risk": state.risk})
+                    return
+
+                if self.path == "/api/symbols/provision":
+                    if role != "it_ops":
+                        state.record_audit(user, "DENIED_SYMBOL_PROVISION", {"role": role})
+                        self._send_json(403, {"error": "forbidden: requires it_ops role"})
+                        return
+                    slot_id = int(body.get("slot_id", -1))
+                    if slot_id < 0 or slot_id >= 1024:
+                        self._send_json(400, {"error": "slot_id must be 0..1023"})
+                        return
+                    rec = {
+                        "slot_id": slot_id,
+                        "symbol": str(body.get("symbol", f"SYM-{slot_id}")),
+                        "sec_id": int(body.get("sec_id", slot_id)),
+                        "enabled": bool(body.get("enabled", True)),
+                        "kill": bool(body.get("kill", False)),
+                        "mode": int(body.get("mode", 2)),
+                        "skew_shift": int(body.get("skew_shift", 0)),
+                        "max_pos": int(body.get("max_pos", 0)),
+                    }
+                    state.symbols[slot_id] = rec
+                    if state.rtl_bridge is not None:
+                        state.rtl_bridge.provision_symbol(
+                            rec["slot_id"], rec["sec_id"], rec["enabled"],
+                            rec["kill"], rec["mode"], rec["skew_shift"], rec["max_pos"],
+                        )
+                    state.record_audit(user, "SYMBOL_PROVISIONED", rec)
+                    self._send_json(200, {"provisioned": rec})
+                    return
+
+                if self.path == "/api/symbols/kill":
+                    if role != "risk_officer":
+                        state.record_audit(user, "DENIED_SYMBOL_KILL", {"role": role})
+                        self._send_json(403, {"error": "forbidden: requires risk_officer role"})
+                        return
+                    slot_id = int(body.get("slot_id", -1))
+                    if slot_id not in state.symbols:
+                        self._send_json(404, {"error": "symbol slot not provisioned"})
+                        return
+                    engaged = bool(body.get("engaged", True))
+                    rec = state.symbols[slot_id]
+                    rec["kill"] = engaged
+                    if state.rtl_bridge is not None:
+                        state.rtl_bridge.provision_symbol(
+                            rec["slot_id"], rec["sec_id"], rec["enabled"],
+                            rec["kill"], rec["mode"], rec["skew_shift"], rec["max_pos"],
+                        )
+                    state.record_audit(user, "SYMBOL_KILL_SWITCH", {"slot_id": slot_id, "symbol": rec["symbol"], "engaged": engaged})
+                    self._send_json(200, {"slot_id": slot_id, "kill": engaged, "symbol": rec["symbol"]})
                     return
 
                 self._send_json(404, {"error": "not_found"})

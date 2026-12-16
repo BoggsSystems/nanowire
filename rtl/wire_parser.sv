@@ -12,7 +12,7 @@ module wire_parser (
     input  logic [63:0]        ptp_ts_ns,
 
     // Decoded 1-Cycle Pulses & Payload
-    output logic [2:0]         out_symbol_id,
+    output logic [9:0]         out_symbol_id,
     output logic [63:0]        out_ptp_ts_ns,
 
     output logic               md_valid,
@@ -73,7 +73,7 @@ module wire_parser (
             r_f5                <= 16'sd0;
             r_f6                <= 16'sd0;
 
-            out_symbol_id       <= 3'd0;
+            out_symbol_id       <= 10'd0;
             out_ptp_ts_ns       <= 64'd0;
             md_valid            <= 1'b0;
             md_bid_px           <= 16'sd0;
@@ -122,9 +122,9 @@ module wire_parser (
                     r_f6     <= signed'(s_axis_tdata[63:48]);
                     beat_cnt <= s_axis_tlast ? 2'd0 : 2'd2;
                 end else begin
-                    // Beat 2: commit frame
+                    // Beat 2: commit frame (assemble 10-bit symbol_id from {Beat2[22:16], Beat0[10:8]})
                     beat_cnt      <= 2'd0;
-                    out_symbol_id <= r_sym_id;
+                    out_symbol_id <= {s_axis_tdata[22:16], r_sym_id};
                     out_ptp_ts_ns <= r_ptp_ts;
 
                     if (s_axis_tlast) begin
