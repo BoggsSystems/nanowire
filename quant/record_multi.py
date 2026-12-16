@@ -59,6 +59,27 @@ def top5_depth(bids: dict[float, float], asks: dict[float, float]) -> tuple[floa
     return best_bid, best_ask, bid_sum, ask_sum
 
 
+def maintain_book(book: dict[str, dict[float, float]], upd_bids: bool, upd_asks: bool) -> None:
+    bids, asks = book["bids"], book["asks"]
+    if upd_bids and bids and asks:
+        max_b = max(bids)
+        for p in [k for k in asks if k <= max_b]:
+            asks.pop(p, None)
+    if upd_asks and bids and asks:
+        min_a = min(asks)
+        for p in [k for k in bids if k >= min_a]:
+            bids.pop(p, None)
+    if len(bids) > 10:
+        for p in sorted(bids.keys(), reverse=True)[10:]:
+            bids.pop(p, None)
+    if len(asks) > 10:
+        for p in sorted(asks.keys())[:10]:
+            pass
+        keep = set(sorted(asks.keys())[:10])
+        for p in [k for k in asks if k not in keep]:
+            asks.pop(p, None)
+
+
 async def binance_futures_task(state: dict, ssl_ctx: ssl.SSLContext, duration: int, t_start: float) -> None:
     streams = "/".join(
         [f"{v['bin']}@bookTicker" for v in PAIRS.values()] +
@@ -220,6 +241,7 @@ async def record_all(duration: int, max_ticks: int, out_dir: Path) -> None:
         while total_ticks < max_ticks and (time.monotonic() - t_start) < duration:
             try:
                 async with websockets.connect("wss://ws.kraken.com/v2", ssl=ssl_ctx, ping_interval=20, ping_timeout=20) as ws:
+                    books = {p: {"bids": {}, "asks": {}} for p in PAIRS}
                     await ws.send(json.dumps({"method": "subscribe", "params": {"channel": "book", "symbol": symbols, "depth": 10}}))
                     await ws.send(json.dumps({"method": "subscribe", "params": {"channel": "trade", "symbol": symbols}}))
                     state["active_feeds"].add("kraken")
@@ -233,12 +255,16 @@ async def record_all(duration: int, max_ticks: int, out_dir: Path) -> None:
                         ch = msg.get("channel")
 
                         if ch == "book" and "data" in msg:
+                            is_snap = (msg.get("type") == "snapshot")
                             for d in msg["data"]:
                                 pair = d.get("symbol")
                                 if pair not in PAIRS:
                                     continue
+                                if is_snap:
+                                    books[pair] = {"bids": {}, "asks": {}}
                                 apply_levels(books[pair]["bids"], d.get("bids", []))
                                 apply_levels(books[pair]["asks"], d.get("asks", []))
+                                maintain_book(books[pair], bool(d.get("bids")), bool(d.get("asks")))
                                 b, a = books[pair]["bids"], books[pair]["asks"]
                                 if not (b and a):
                                     continue
@@ -251,6 +277,8 @@ async def record_all(duration: int, max_ticks: int, out_dir: Path) -> None:
                                 cfg = PAIRS[pair]
                                 b_px = clamp_s16(10000 + round((best_bid - ref) * cfg["scale"]))
                                 a_px = clamp_s16(10000 + round((best_ask - ref) * cfg["scale"]))
+                                if a_px <= b_px:
+                                    a_px = clamp_s16(b_px + 1)
                                 b_qty = clamp_s16(max(1, round(bid_d5 * cfg["qty_mult"])))
                                 a_qty = clamp_s16(max(1, round(ask_d5 * cfg["qty_mult"])))
                                 lead_usd = get_lead_consensus(state, pair)
@@ -276,10 +304,14 @@ async def record_all(duration: int, max_ticks: int, out_dir: Path) -> None:
                                 if not (b and a):
                                     continue
                                 best_bid, best_ask, bid_d5, ask_d5 = top5_depth(b, a)
+                                if best_bid >= best_ask:
+                                    continue
                                 ref = ref_mids[pair]
                                 cfg = PAIRS[pair]
                                 b_px = clamp_s16(10000 + round((best_bid - ref) * cfg["scale"]))
                                 a_px = clamp_s16(10000 + round((best_ask - ref) * cfg["scale"]))
+                                if a_px <= b_px:
+                                    a_px = clamp_s16(b_px + 1)
                                 b_qty = clamp_s16(max(1, round(bid_d5 * cfg["qty_mult"])))
                                 a_qty = clamp_s16(max(1, round(ask_d5 * cfg["qty_mult"])))
                                 lead_usd = get_lead_consensus(state, pair)

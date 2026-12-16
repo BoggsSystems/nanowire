@@ -29,9 +29,13 @@ def load_csv_stream(csv_path: Path):
         r = csv.DictReader(f)
         try:
             for row in r:
-                bid_px.append(int(row["bid_px"]))
+                b = int(row["bid_px"])
+                a = int(row["ask_px"])
+                if b <= 0 or a <= b:
+                    continue
+                bid_px.append(b)
                 bid_qty.append(int(row["bid_qty"]))
-                ask_px.append(int(row["ask_px"]))
+                ask_px.append(a)
                 ask_qty.append(int(row["ask_qty"]))
                 trade_sq.append(int(row["trade_signed_qty"]))
                 lead_mid.append(int(row.get("lead_mid_px", 0)))
@@ -225,6 +229,14 @@ def main() -> None:
     X_train, y_train = X[:split], y[:split]
     X_test, y_test = X[split:-args.horizon], y[split:-args.horizon]
 
+    if args.input and len(y_train) > 0:
+        dead_zone = min(2.0, max(1.0, float(np.percentile(np.abs(y_train), 70))))
+        y_fit = np.where(np.abs(y_train) < dead_zone, 0.0, y_train)
+        sample_weight = np.where(np.abs(y_train) >= dead_zone, 4.0, 1.0)
+    else:
+        y_fit = y_train
+        sample_weight = None
+
     min_samples = max(10, min(50, len(X_train) // 25))
     model = lgb.LGBMRegressor(
         n_estimators=4,
@@ -236,7 +248,7 @@ def main() -> None:
         random_state=42,
         verbose=-1,
     )
-    model.fit(X_train, y_train)
+    model.fit(X_train, y_fit, sample_weight=sample_weight)
 
     train_preds = model.predict(X_train)
     preds = model.predict(X_test)
