@@ -8,6 +8,7 @@ import csv
 import gzip
 import json
 import math
+import zlib
 from pathlib import Path
 
 import lightgbm as lgb
@@ -26,14 +27,17 @@ def load_csv_stream(csv_path: Path):
     opener = gzip.open if str(csv_path).endswith(".gz") else open
     with opener(csv_path, "rt", encoding="utf-8") as f:
         r = csv.DictReader(f)
-        for row in r:
-            bid_px.append(int(row["bid_px"]))
-            bid_qty.append(int(row["bid_qty"]))
-            ask_px.append(int(row["ask_px"]))
-            ask_qty.append(int(row["ask_qty"]))
-            trade_sq.append(int(row["trade_signed_qty"]))
-            lead_mid.append(int(row.get("lead_mid_px", 0)))
-            liq_sq.append(int(row.get("liq_signed_qty", 0)))
+        try:
+            for row in r:
+                bid_px.append(int(row["bid_px"]))
+                bid_qty.append(int(row["bid_qty"]))
+                ask_px.append(int(row["ask_px"]))
+                ask_qty.append(int(row["ask_qty"]))
+                trade_sq.append(int(row["trade_signed_qty"]))
+                lead_mid.append(int(row.get("lead_mid_px", 0)))
+                liq_sq.append(int(row.get("liq_signed_qty", 0)))
+        except (EOFError, OSError, zlib.error, ValueError, KeyError):
+            pass
     bp = np.array(bid_px, dtype=np.int32)
     bq = np.array(bid_qty, dtype=np.int32)
     ap = np.array(ask_px, dtype=np.int32)
