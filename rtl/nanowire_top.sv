@@ -15,6 +15,7 @@ module nanowire_top
     input  logic               kill_switch_in,
     input  logic [1:0]         sim_fill_in,
     input  logic signed [15:0] lead_mid_in,
+    input  logic signed [15:0] liq_signed_in,
 
     // Out-of-Band Control / Ping-Pong SRAM Config & Integrity
     input  logic               cfg_tree_we,
@@ -62,13 +63,13 @@ module nanowire_top
     // Stage 1 -> Stage 2
     logic               s1_valid;
     logic signed [15:0] s1_bid_px, s1_bid_qty, s1_ask_px, s1_ask_qty;
-    logic signed [15:0] s1_mid_px, s1_mid_delta, s1_trade_sq, s1_order_qty, s1_lead_mid;
+    logic signed [15:0] s1_mid_px, s1_mid_delta, s1_trade_sq, s1_order_qty, s1_lead_mid, s1_liq_signed;
     logic               s1_kill_switch;
     logic [1:0]         s1_sim_fill;
 
     // Stage 2 -> Stage 3
     logic               s2_valid;
-    logic signed [15:0] s2_f0_spread, s2_f1_imbalance, s2_f2_ofi, s2_f3_vol, s2_f4_lead_delta;
+    logic signed [15:0] s2_f0_spread, s2_f1_imbalance, s2_f2_ofi, s2_f3_vol, s2_f4_lead_delta, s2_f5_liq_impulse;
     logic signed [15:0] s2_bid_px, s2_ask_px, s2_mid_px, s2_order_qty;
     logic               s2_kill_switch;
     logic [1:0]         s2_sim_fill;
@@ -109,23 +110,7 @@ module nanowire_top
         .kill_switch_in   (kill_switch_in),
         .sim_fill_in      (sim_fill_in),
         .lead_mid_in      (lead_mid_in),
-        .s1_valid         (s1_valid),
-        .s1_bid_px        (s1_bid_px),
-        .s1_bid_qty       (s1_bid_qty),
-        .s1_ask_px        (s1_ask_px),
-        .s1_ask_qty       (s1_ask_qty),
-        .s1_mid_px        (s1_mid_px),
-        .s1_mid_delta     (s1_mid_delta),
-        .s1_trade_sq      (s1_trade_sq),
-        .s1_order_qty     (s1_order_qty),
-        .s1_kill_switch   (s1_kill_switch),
-        .s1_sim_fill      (s1_sim_fill),
-        .s1_lead_mid      (s1_lead_mid)
-    );
-
-    feature_engine u_feat (
-        .clk              (clk),
-        .rst_n            (rst_n),
+        .liq_signed_in    (liq_signed_in),
         .s1_valid         (s1_valid),
         .s1_bid_px        (s1_bid_px),
         .s1_bid_qty       (s1_bid_qty),
@@ -138,13 +123,33 @@ module nanowire_top
         .s1_kill_switch   (s1_kill_switch),
         .s1_sim_fill      (s1_sim_fill),
         .s1_lead_mid      (s1_lead_mid),
-        .s2_valid         (s2_valid),
-        .s2_f0_spread     (s2_f0_spread),
-        .s2_f1_imbalance  (s2_f1_imbalance),
-        .s2_f2_ofi        (s2_f2_ofi),
-        .s2_f3_vol        (s2_f3_vol),
-        .s2_f4_lead_delta (s2_f4_lead_delta),
-        .s2_bid_px        (s2_bid_px),
+        .s1_liq_signed    (s1_liq_signed)
+    );
+
+    feature_engine u_feat (
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .s1_valid          (s1_valid),
+        .s1_bid_px         (s1_bid_px),
+        .s1_bid_qty        (s1_bid_qty),
+        .s1_ask_px         (s1_ask_px),
+        .s1_ask_qty        (s1_ask_qty),
+        .s1_mid_px         (s1_mid_px),
+        .s1_mid_delta      (s1_mid_delta),
+        .s1_trade_sq       (s1_trade_sq),
+        .s1_order_qty      (s1_order_qty),
+        .s1_kill_switch    (s1_kill_switch),
+        .s1_sim_fill       (s1_sim_fill),
+        .s1_lead_mid       (s1_lead_mid),
+        .s1_liq_signed     (s1_liq_signed),
+        .s2_valid          (s2_valid),
+        .s2_f0_spread      (s2_f0_spread),
+        .s2_f1_imbalance   (s2_f1_imbalance),
+        .s2_f2_ofi         (s2_f2_ofi),
+        .s2_f3_vol         (s2_f3_vol),
+        .s2_f4_lead_delta  (s2_f4_lead_delta),
+        .s2_f5_liq_impulse (s2_f5_liq_impulse),
+        .s2_bid_px         (s2_bid_px),
         .s2_ask_px       (s2_ask_px),
         .s2_mid_px       (s2_mid_px),
         .s2_order_qty    (s2_order_qty),
@@ -169,6 +174,7 @@ module nanowire_top
         .s2_f2_ofi         (s2_f2_ofi),
         .s2_f3_vol         (s2_f3_vol),
         .s2_f4_lead_delta  (s2_f4_lead_delta),
+        .s2_f5_liq_impulse (s2_f5_liq_impulse),
         .s2_bid_px         (s2_bid_px),
         .s2_ask_px         (s2_ask_px),
         .s2_mid_px         (s2_mid_px),

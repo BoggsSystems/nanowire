@@ -21,6 +21,7 @@ module gbdt_inference
     input  logic signed [15:0] s2_f2_ofi,
     input  logic signed [15:0] s2_f3_vol,
     input  logic signed [15:0] s2_f4_lead_delta,
+    input  logic signed [15:0] s2_f5_liq_impulse,
     input  logic signed [15:0] s2_bid_px,
     input  logic signed [15:0] s2_ask_px,
     input  logic signed [15:0] s2_mid_px,
@@ -60,7 +61,8 @@ module gbdt_inference
         input logic signed [15:0] f1,
         input logic signed [15:0] f2,
         input logic signed [15:0] f3,
-        input logic signed [15:0] f4
+        input logic signed [15:0] f4,
+        input logic signed [15:0] f5
     );
         logic signed [15:0] feats [8];
         logic [1:0] leaf_idx;
@@ -69,7 +71,7 @@ module gbdt_inference
         feats[2] = f2;
         feats[3] = f3;
         feats[4] = f4;
-        feats[5] = 16'sd0;
+        feats[5] = f5;
         feats[6] = 16'sd0;
         feats[7] = 16'sd0;
 
@@ -167,7 +169,8 @@ module gbdt_inference
                     s2_f1_imbalance,
                     s2_f2_ofi,
                     s2_f3_vol,
-                    s2_f4_lead_delta
+                    s2_f4_lead_delta,
+                    s2_f5_liq_impulse
                 );
             end
 

@@ -43,6 +43,7 @@ struct TickVec {
     sim_fill: u8,
     hw_rollback: u8,
     lead_mid_px: i16,
+    liq_signed_qty: i16,
     exp_ml_score: i16,
     exp_bid_qpx: i16,
     exp_ask_qpx: i16,
@@ -79,6 +80,7 @@ struct NanowireEngine {
     prev_mid_px: i16,
     ofi_acc: i32,
     vol_acc: i32,
+    liq_acc: i32,
     active_bank: usize,
     cur_pos: i16,
     rate_reg: u16,
@@ -90,7 +92,7 @@ fn clamp_s16(v: i32) -> i16 {
 }
 
 #[inline(always)]
-fn eval_tree(t: &GbdtTree, f: &[i16; 5]) -> i32 {
+fn eval_tree(t: &GbdtTree, f: &[i16; 6]) -> i32 {
     let idx = if f[t.root_feat] <= t.root_thresh {
         if f[t.left_feat] <= t.left_thresh { 0 } else { 1 }
     } else {
@@ -107,6 +109,7 @@ impl NanowireEngine {
             prev_mid_px: 0,
             ofi_acc: 0,
             vol_acc: 0,
+            liq_acc: 0,
             active_bank: 0,
             cur_pos: 0,
             rate_reg: 0,
@@ -117,6 +120,7 @@ impl NanowireEngine {
         self.prev_mid_px = 0;
         self.ofi_acc = 0;
         self.vol_acc = 0;
+        self.liq_acc = 0;
         self.active_bank = 0;
         self.cur_pos = 0;
         self.rate_reg = 0;
@@ -132,14 +136,16 @@ impl NanowireEngine {
         let f1 = clamp_s16((v.bid_qty as i32) - (v.ask_qty as i32));
         let ofi_next = self.ofi_acc - (self.ofi_acc >> 2) + (v.trade_sq as i32);
         let vol_next = self.vol_acc - (self.vol_acc >> 2) + mid_delta;
+        let liq_next = self.liq_acc - (self.liq_acc >> 2) + (v.liq_signed_qty as i32);
         self.ofi_acc = ofi_next;
         self.vol_acc = vol_next;
+        self.liq_acc = liq_next;
         let f4 = if v.lead_mid_px == 0 {
             0
         } else {
             clamp_s16((v.lead_mid_px as i32) - (mid_px as i32))
         };
-        let feats = [f0, f1, clamp_s16(ofi_next), clamp_s16(vol_next), f4];
+        let feats = [f0, f1, clamp_s16(ofi_next), clamp_s16(vol_next), f4, clamp_s16(liq_next)];
 
         let rollback_ev = (v.hw_rollback != 0) as u8;
         if rollback_ev != 0 || v.bank_swap != 0 {
@@ -283,17 +289,18 @@ fn load_vectors(path: &str) -> Vec<TickVec> {
             sim_fill: c[9].parse().unwrap(),
             hw_rollback: c[10].parse().unwrap(),
             lead_mid_px: c[11].parse().unwrap(),
-            exp_ml_score: c[12].parse().unwrap(),
-            exp_bid_qpx: c[13].parse().unwrap(),
-            exp_ask_qpx: c[14].parse().unwrap(),
-            exp_bid_valid: c[15].parse().unwrap(),
-            exp_ask_valid: c[16].parse().unwrap(),
-            exp_cxl_bid: c[17].parse().unwrap(),
-            exp_cxl_ask: c[18].parse().unwrap(),
-            exp_risk_mask: c[19].parse().unwrap(),
-            exp_cur_pos: c[20].parse().unwrap(),
-            exp_bank_epoch: c[21].parse().unwrap(),
-            exp_rollback_ev: c[22].parse().unwrap(),
+            liq_signed_qty: c[12].parse().unwrap(),
+            exp_ml_score: c[13].parse().unwrap(),
+            exp_bid_qpx: c[14].parse().unwrap(),
+            exp_ask_qpx: c[15].parse().unwrap(),
+            exp_bid_valid: c[16].parse().unwrap(),
+            exp_ask_valid: c[17].parse().unwrap(),
+            exp_cxl_bid: c[18].parse().unwrap(),
+            exp_cxl_ask: c[19].parse().unwrap(),
+            exp_risk_mask: c[20].parse().unwrap(),
+            exp_cur_pos: c[21].parse().unwrap(),
+            exp_bank_epoch: c[22].parse().unwrap(),
+            exp_rollback_ev: c[23].parse().unwrap(),
         });
     }
     vecs

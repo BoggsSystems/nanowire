@@ -33,7 +33,7 @@ struct TickVec {
     int16_t bid_px, bid_qty, ask_px, ask_qty;
     int16_t trade_sq, order_qty;
     int kill_switch, bank_swap, sim_fill, hw_rollback;
-    int16_t lead_mid_px;
+    int16_t lead_mid_px, liq_signed_qty;
     int16_t exp_ml_score;
     int16_t exp_bid_qpx, exp_ask_qpx;
     int exp_bid_valid, exp_ask_valid;
@@ -112,17 +112,18 @@ static bool load_vectors(const std::string& path, std::vector<TickVec>& vecs) {
         v.sim_fill        = std::stoi(c[9]);
         v.hw_rollback     = std::stoi(c[10]);
         v.lead_mid_px     = static_cast<int16_t>(std::stoi(c[11]));
-        v.exp_ml_score    = static_cast<int16_t>(std::stoi(c[12]));
-        v.exp_bid_qpx     = static_cast<int16_t>(std::stoi(c[13]));
-        v.exp_ask_qpx     = static_cast<int16_t>(std::stoi(c[14]));
-        v.exp_bid_valid   = std::stoi(c[15]);
-        v.exp_ask_valid   = std::stoi(c[16]);
-        v.exp_cxl_bid     = std::stoi(c[17]);
-        v.exp_cxl_ask     = std::stoi(c[18]);
-        v.exp_risk_mask   = std::stoi(c[19]);
-        v.exp_cur_pos     = static_cast<int16_t>(std::stoi(c[20]));
-        v.exp_bank_epoch  = std::stoi(c[21]);
-        v.exp_rollback_ev = std::stoi(c[22]);
+        v.liq_signed_qty  = static_cast<int16_t>(std::stoi(c[12]));
+        v.exp_ml_score    = static_cast<int16_t>(std::stoi(c[13]));
+        v.exp_bid_qpx     = static_cast<int16_t>(std::stoi(c[14]));
+        v.exp_ask_qpx     = static_cast<int16_t>(std::stoi(c[15]));
+        v.exp_bid_valid   = std::stoi(c[16]);
+        v.exp_ask_valid   = std::stoi(c[17]);
+        v.exp_cxl_bid     = std::stoi(c[18]);
+        v.exp_cxl_ask     = std::stoi(c[19]);
+        v.exp_risk_mask   = std::stoi(c[20]);
+        v.exp_cur_pos     = static_cast<int16_t>(std::stoi(c[21]));
+        v.exp_bank_epoch  = std::stoi(c[22]);
+        v.exp_rollback_ev = std::stoi(c[23]);
         vecs.push_back(v);
     }
     return true;
@@ -162,6 +163,7 @@ int main(int argc, char** argv) {
     dut->kill_switch_in        = 0;
     dut->sim_fill_in           = 0;
     dut->lead_mid_in           = 0;
+    dut->liq_signed_in         = 0;
     dut->cfg_max_notional      = static_cast<uint32_t>(risk.max_notional);
     dut->cfg_max_pos           = static_cast<uint16_t>(risk.max_pos);
     dut->cfg_max_collar        = static_cast<uint16_t>(risk.max_collar);
@@ -239,11 +241,13 @@ int main(int argc, char** argv) {
             dut->kill_switch_in   = v.kill_switch;
             dut->sim_fill_in      = v.sim_fill;
             dut->lead_mid_in      = static_cast<uint16_t>(v.lead_mid_px);
+            dut->liq_signed_in    = static_cast<uint16_t>(v.liq_signed_qty);
         } else {
             dut->tick_valid     = 0;
             dut->kill_switch_in = 0;
             dut->sim_fill_in    = 0;
             dut->lead_mid_in    = 0;
+            dut->liq_signed_in  = 0;
         }
 
         // Align Ping-Pong SRAM swap & 1-cycle autonomous rollback with Stage 3a (2 cycles after ingress)

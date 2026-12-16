@@ -54,6 +54,7 @@ class NanowireGoldenModel:
         self.prev_mid_px = 0
         self.ofi_acc = 0
         self.vol_acc = 0
+        self.liq_acc = 0
         self.active_bank = 0
         self.cur_pos = 0
         self.rate_window = [0] * 16
@@ -71,6 +72,7 @@ class NanowireGoldenModel:
         sim_fill: int = 0,
         hw_rollback: int = 0,
         lead_mid_px: int = 0,
+        liq_signed_qty: int = 0,
     ) -> dict:
         # Stage 1: Hardware LOB
         mid_px = clamp_s16((bid_px + ask_px) >> 1)
@@ -82,12 +84,15 @@ class NanowireGoldenModel:
         f1_imbalance = clamp_s16(bid_qty - ask_qty)
         ofi_next = self.ofi_acc - (self.ofi_acc >> 2) + trade_signed_qty
         vol_next = self.vol_acc - (self.vol_acc >> 2) + mid_delta
+        liq_next = self.liq_acc - (self.liq_acc >> 2) + liq_signed_qty
         self.ofi_acc = ofi_next
         self.vol_acc = vol_next
+        self.liq_acc = liq_next
         f2_ofi = clamp_s16(ofi_next)
         f3_vol = clamp_s16(vol_next)
         f4_lead_delta = 0 if lead_mid_px == 0 else clamp_s16(lead_mid_px - mid_px)
-        feats = [f0_spread, f1_imbalance, f2_ofi, f3_vol, f4_lead_delta]
+        f5_liq_impulse = clamp_s16(liq_next)
+        feats = [f0_spread, f1_imbalance, f2_ofi, f3_vol, f4_lead_delta, f5_liq_impulse]
 
         # Stage 3: Twin-Memory Ping-Pong SRAM GBDT (atomic swap + 1-cycle rollback)
         rollback_ev = 1 if hw_rollback else 0
@@ -190,6 +195,7 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
         hw_rollback = 1 if i == 750 else 0
         sim_fill = 0
         lead_mid_px = mid
+        liq_sq = 0
 
         if 40 <= i <= 65 and (i % 2 == 0):
             sim_fill = 1
@@ -198,11 +204,13 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
             ask_qty = 35
             trade_sq = -25
             lead_mid_px = mid - 6
+            liq_sq = -40
         elif 250 <= i <= 290:
             bid_qty = 45
             ask_qty = 5
             trade_sq = 25
             lead_mid_px = mid + 6
+            liq_sq = 40
         elif 310 <= i <= 335 and (i % 2 == 0):
             sim_fill = 2
         elif 410 <= i <= 450:
@@ -210,6 +218,7 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
             ask_qty = 10
             trade_sq = 20
             lead_mid_px = mid + 5
+            liq_sq = 30
         elif 600 <= i <= 605:
             order_qty = 600
         elif 650 <= i <= 655:
@@ -233,6 +242,7 @@ def generate_vectors(num_ticks: int = 1024) -> list[dict]:
                 "sim_fill": sim_fill,
                 "hw_rollback": hw_rollback,
                 "lead_mid_px": lead_mid_px,
+                "liq_signed_qty": liq_sq,
             }
         )
     return vectors
@@ -300,6 +310,7 @@ def main() -> None:
         "sim_fill",
         "hw_rollback",
         "lead_mid_px",
+        "liq_signed_qty",
         "ml_score",
         "bid_quote_px",
         "ask_quote_px",
@@ -328,6 +339,7 @@ def main() -> None:
                 v["sim_fill"],
                 v["hw_rollback"],
                 v["lead_mid_px"],
+                v["liq_signed_qty"],
             )
             w.writerow({**v, **out})
 
