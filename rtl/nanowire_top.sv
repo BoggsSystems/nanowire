@@ -219,6 +219,7 @@ module nanowire_top
         .s3_sim_fill           (s3_sim_fill),
         .s3_bank_epoch         (s3_bank_epoch),
         .s3_rollback_event     (s3_rollback_event),
+        .ext_pos_in            (16'sd0),
         .tx_valid              (tx_valid),
         .tx_ml_score           (tx_ml_score),
         .bid_quote_px          (bid_quote_px),

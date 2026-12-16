@@ -172,12 +172,14 @@ module order_tracker
             end
 
             // Inline Formal / SVA Safety Invariants
+`ifndef SYNTHESIS
             assert (!(fire_bid_w && (slot_state[0] != ORD_LIVE)))
                 else $fatal(1, "SVA VIOLATION: Hardware cancel fired on non-LIVE Bid!");
             assert (!(fire_ask_w && (slot_state[1] != ORD_LIVE)))
                 else $fatal(1, "SVA VIOLATION: Hardware cancel fired on non-LIVE Ask!");
             assert (!(absorb_w && forward_w))
                 else $fatal(1, "SVA VIOLATION: Absorbed race CXL_REJ leaked to client!");
+`endif
         end
     end
 

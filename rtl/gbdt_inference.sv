@@ -175,10 +175,12 @@ module gbdt_inference
             end
 
             // Inline SVA Safety Invariants for Twin-Memory Switch
+`ifndef SYNTHESIS
             assert (!((swap_fire || rollback_fire) && !bank_armed[~active_bank]))
                 else $fatal(1, "SVA VIOLATION: Switched to unarmed ML bank!");
             assert (!(write_allowed && s2_valid && (cfg_bank_sel == active_bank)))
                 else $fatal(1, "SVA VIOLATION: Active ML bank overwritten during live traffic!");
+`endif
         end
     end
 

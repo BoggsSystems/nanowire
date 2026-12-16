@@ -612,6 +612,7 @@ module nanowire_appliance_top
     // -------------------------------------------------------------------------
     // Inline Formal / SVA Hardware Safety Proofs
     // -------------------------------------------------------------------------
+`ifndef SYNTHESIS
     always @(posedge clk) begin
         if (rst_n) begin
             assert (!((effective_op_mode_out == 2'd0) && (tx_laser_en || m_axis_oe_tvalid)))
@@ -622,5 +623,6 @@ module nanowire_appliance_top
                 else $fatal(1, "APPLIANCE SVA VIOLATION: FULL_SHIELD active without PTP lock!");
         end
     end
+`endif
 
 endmodule

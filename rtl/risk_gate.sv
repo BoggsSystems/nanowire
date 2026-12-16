@@ -27,7 +27,7 @@ module risk_gate
     input  logic [1:0]         s3_sim_fill,
     input  logic               s3_bank_epoch,
     input  logic               s3_rollback_event,
-    input  logic signed [15:0] ext_pos_in = 16'sd0,
+    input  logic signed [15:0] ext_pos_in,
 
     // Stage 4 TX Egress (Two-Sided Market Making)
     output logic               tx_valid,
@@ -176,6 +176,7 @@ module risk_gate
             end
 
             // Inline Formal / SVA Safety Invariants
+`ifndef SYNTHESIS
             assert (!((cfg_op_mode == 2'd0) && (laser_en_w || live_bid_ok_w || live_ask_ok_w || live_cxl_bid_w || live_cxl_ask_w)))
                 else $fatal(1, "SVA VIOLATION: Live TX enabled in SHADOW_TAP mode!");
             assert (!(s3_valid && s3_kill_switch && (live_bid_ok_w || live_ask_ok_w)))
@@ -186,6 +187,7 @@ module risk_gate
                 else $fatal(1, "SVA VIOLATION: Bid quote violated hard risk limit!");
             assert (!(live_ask_ok_w && ((ask_notional_w > cfg_max_notional) || ask_pos_exceed_w)))
                 else $fatal(1, "SVA VIOLATION: Ask quote violated hard risk limit!");
+`endif
         end
     end
 
