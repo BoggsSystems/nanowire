@@ -1,6 +1,7 @@
 obj_dir/
 obj_dir_tracker/
 obj_dir_appliance/
+obj_dir_parsers/
 engine-rs/target/
 data/
 *.vcd
