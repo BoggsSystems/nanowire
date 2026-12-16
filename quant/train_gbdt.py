@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 from pathlib import Path
@@ -14,6 +15,25 @@ import numpy as np
 
 def clamp_s16(val: int) -> int:
     return max(-32768, min(32767, int(val)))
+
+
+def load_csv_stream(csv_path: Path):
+    bid_px, bid_qty, ask_px, ask_qty, trade_sq = [], [], [], [], []
+    with csv_path.open() as f:
+        r = csv.DictReader(f)
+        for row in r:
+            bid_px.append(int(row["bid_px"]))
+            bid_qty.append(int(row["bid_qty"]))
+            ask_px.append(int(row["ask_px"]))
+            ask_qty.append(int(row["ask_qty"]))
+            trade_sq.append(int(row["trade_signed_qty"]))
+    bp = np.array(bid_px, dtype=np.int32)
+    bq = np.array(bid_qty, dtype=np.int32)
+    ap = np.array(ask_px, dtype=np.int32)
+    aq = np.array(ask_qty, dtype=np.int32)
+    tsq = np.array(trade_sq, dtype=np.int32)
+    mid = (bp + ap) >> 1
+    return bp, bq, ap, aq, tsq, mid
 
 
 def generate_microstructure_stream(n_ticks: int = 20000, seed: int = 42):
@@ -44,14 +64,12 @@ def generate_microstructure_stream(n_ticks: int = 20000, seed: int = 42):
         regime_left -= 1
 
         if regime == 1:
-            # Informed buyers sweeping asks -> future mid moves UP
             cur_mid += int(rng.choice([0, 1, 1, 2]))
             bq = int(rng.integers(28, 55))
             aq = int(rng.integers(3, 14))
             tsq = int(rng.integers(12, 32))
             spread = int(rng.choice([2, 4]))
         elif regime == -1:
-            # Informed sellers sweeping bids -> future mid moves DOWN
             cur_mid += int(rng.choice([0, -1, -1, -2]))
             bq = int(rng.integers(3, 14))
             aq = int(rng.integers(28, 55))
@@ -153,39 +171,57 @@ def lgb_node_to_hw_tree(tree_structure: dict, scale: float) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--input", default=None, help="Optional live/recorded L2 CSV")
     parser.add_argument("--ticks", type=int, default=20000)
     parser.add_argument("--horizon", type=int, default=5)
     args = parser.parse_args()
 
-    bid_px, bid_qty, ask_px, ask_qty, trade_sq, mid = generate_microstructure_stream(args.ticks, seed=42)
+    if args.input:
+        bid_px, bid_qty, ask_px, ask_qty, trade_sq, mid = load_csv_stream(Path(args.input))
+        src_label = f"Live CSV ({args.input})"
+        split = int(len(bid_px) * 0.6)
+    else:
+        bid_px, bid_qty, ask_px, ask_qty, trade_sq, mid = generate_microstructure_stream(args.ticks, seed=42)
+        src_label = "Synthetic Microstructure"
+        split = int(len(bid_px) * 0.7)
+
+    n_total = len(bid_px)
     X = extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq)
 
-    # Target: forward mid-price move over next `horizon` ticks (adverse selection proxy)
-    y = np.zeros(args.ticks, dtype=np.float32)
+    y = np.zeros(n_total, dtype=np.float32)
     y[:-args.horizon] = mid[args.horizon:] - mid[:-args.horizon]
 
-    split = int(args.ticks * 0.7)
     X_train, y_train = X[:split], y[:split]
     X_test, y_test = X[split:-args.horizon], y[split:-args.horizon]
 
+    min_samples = max(10, min(50, len(X_train) // 25))
     model = lgb.LGBMRegressor(
         n_estimators=4,
         max_depth=2,
         num_leaves=4,
         learning_rate=0.35,
-        min_child_samples=50,
+        min_child_samples=min_samples,
         subsample=1.0,
         random_state=42,
         verbose=-1,
     )
     model.fit(X_train, y_train)
 
+    train_preds = model.predict(X_train)
     preds = model.predict(X_test)
-    corr = float(np.corrcoef(preds, y_test)[0, 1])
+    if np.std(preds) > 1e-9 and np.std(y_test) > 1e-9:
+        corr = float(np.corrcoef(preds, y_test)[0, 1])
+    else:
+        corr = 0.0
+
+    # Auto-calibrate hardware quantization scale so 95th percentile maps near +/-18
+    p95 = float(np.percentile(np.abs(train_preds), 95))
+    if args.input and p95 > 1e-4:
+        scale = min(64.0, max(4.0, 18.0 / p95))
+    else:
+        scale = 12.0
 
     dump = model.booster_.dump_model()
-    # Scale leaves so toxic bursts cleanly cross +/-18 threshold in hardware
-    scale = 12.0
     hw_trees = [lgb_node_to_hw_tree(t["tree_structure"], scale) for t in dump["tree_info"]]
 
     spec_path = Path(__file__).resolve().parent.parent / "spec" / "nanowire.json"
@@ -200,9 +236,10 @@ def main() -> None:
     print("==========================================================")
     print("  NANOWIRE QUANT BRIDGE (LightGBM -> spec/nanowire.json)")
     print("==========================================================")
+    print(f"  Data Source        : {src_label}")
     print(f"  Training Ticks     : {split} | Test Ticks: {len(X_test)}")
     print(f"  Out-of-Sample Corr : {corr:.4f} (forward {args.horizon}-tick move)")
-    print(f"  Exported Bank 1    : 4 depth-2 quantized trees (scale={scale})")
+    print(f"  Exported Bank 1    : 4 depth-2 quantized trees (scale={scale:.2f})")
     print("==========================================================")
 
 
