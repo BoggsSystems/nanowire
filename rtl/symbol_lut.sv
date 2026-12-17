@@ -35,10 +35,19 @@ module symbol_lut (
 
     localparam int MAX_SYMS = 1024;
 
-    // Direct-mapped 1,024-entry SecurityID -> slot hash table
-    logic        lut_valid  [MAX_SYMS];
-    logic [31:0] lut_sec_id [MAX_SYMS];
-    logic [9:0]  lut_slot   [MAX_SYMS];
+    // 4-Way Set-Associative SecurityID -> slot hash table (1,024 sets x 4 ways = 4,096 entries)
+    logic        lut_valid0  [MAX_SYMS];
+    logic [31:0] lut_sec_id0 [MAX_SYMS];
+    logic [9:0]  lut_slot0   [MAX_SYMS];
+    logic        lut_valid1  [MAX_SYMS];
+    logic [31:0] lut_sec_id1 [MAX_SYMS];
+    logic [9:0]  lut_slot1   [MAX_SYMS];
+    logic        lut_valid2  [MAX_SYMS];
+    logic [31:0] lut_sec_id2 [MAX_SYMS];
+    logic [9:0]  lut_slot2   [MAX_SYMS];
+    logic        lut_valid3  [MAX_SYMS];
+    logic [31:0] lut_sec_id3 [MAX_SYMS];
+    logic [9:0]  lut_slot3   [MAX_SYMS];
 
     // Per-symbol provisioning config table
     logic        sym_enabled    [MAX_SYMS];
@@ -56,9 +65,18 @@ module symbol_lut (
 
     initial begin
         for (int i = 0; i < MAX_SYMS; i++) begin
-            lut_valid[i]      = (i < 8) ? 1'b1 : 1'b0;
-            lut_sec_id[i]     = 32'(i);
-            lut_slot[i]       = 10'(i);
+            lut_valid0[i]     = (i < 8) ? 1'b1 : 1'b0;
+            lut_sec_id0[i]    = 32'(i);
+            lut_slot0[i]      = 10'(i);
+            lut_valid1[i]     = 1'b0;
+            lut_sec_id1[i]    = 32'd0;
+            lut_slot1[i]      = 10'd0;
+            lut_valid2[i]     = 1'b0;
+            lut_sec_id2[i]    = 32'd0;
+            lut_slot2[i]      = 10'd0;
+            lut_valid3[i]     = 1'b0;
+            lut_sec_id3[i]    = 32'd0;
+            lut_slot3[i]      = 10'd0;
             sym_enabled[i]    = (i < 8) ? 1'b1 : 1'b0;
             sym_kill[i]       = 1'b0;
             sym_mode[i]       = 2'd2;
@@ -73,14 +91,42 @@ module symbol_lut (
     wire [9:0] wr_hash_w = hash_sec_id(cfg_sym_sec_id);
     wire [9:0] rd_hash_w = hash_sec_id(lookup_sec_id);
 
+    // Combinational 4-way write-way selector (update in-place if sec_id exists, else first free way)
+    logic [1:0] wr_way_w;
+    always_comb begin
+        if (lut_valid0[wr_hash_w] && (lut_sec_id0[wr_hash_w] == cfg_sym_sec_id))      wr_way_w = 2'd0;
+        else if (lut_valid1[wr_hash_w] && (lut_sec_id1[wr_hash_w] == cfg_sym_sec_id)) wr_way_w = 2'd1;
+        else if (lut_valid2[wr_hash_w] && (lut_sec_id2[wr_hash_w] == cfg_sym_sec_id)) wr_way_w = 2'd2;
+        else if (lut_valid3[wr_hash_w] && (lut_sec_id3[wr_hash_w] == cfg_sym_sec_id)) wr_way_w = 2'd3;
+        else if (!lut_valid0[wr_hash_w]) wr_way_w = 2'd0;
+        else if (!lut_valid1[wr_hash_w]) wr_way_w = 2'd1;
+        else if (!lut_valid2[wr_hash_w]) wr_way_w = 2'd2;
+        else                             wr_way_w = 2'd3;
+    end
+
+    // Combinational 4-way parallel read match
+    wire rd_hit0_w = lut_valid0[rd_hash_w] && (lut_sec_id0[rd_hash_w] == lookup_sec_id);
+    wire rd_hit1_w = lut_valid1[rd_hash_w] && (lut_sec_id1[rd_hash_w] == lookup_sec_id);
+    wire rd_hit2_w = lut_valid2[rd_hash_w] && (lut_sec_id2[rd_hash_w] == lookup_sec_id);
+    wire rd_hit3_w = lut_valid3[rd_hash_w] && (lut_sec_id3[rd_hash_w] == lookup_sec_id);
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
 `ifndef SYNTHESIS
             /* verilator lint_off BLKSEQ */
             for (int i = 0; i < MAX_SYMS; i++) begin
-                lut_valid[i]      = (i < 8) ? 1'b1 : 1'b0;
-                lut_sec_id[i]     = 32'(i);
-                lut_slot[i]       = 10'(i);
+                lut_valid0[i]     = (i < 8) ? 1'b1 : 1'b0;
+                lut_sec_id0[i]    = 32'(i);
+                lut_slot0[i]      = 10'(i);
+                lut_valid1[i]     = 1'b0;
+                lut_sec_id1[i]    = 32'd0;
+                lut_slot1[i]      = 10'd0;
+                lut_valid2[i]     = 1'b0;
+                lut_sec_id2[i]    = 32'd0;
+                lut_slot2[i]      = 10'd0;
+                lut_valid3[i]     = 1'b0;
+                lut_sec_id3[i]    = 32'd0;
+                lut_slot3[i]      = 10'd0;
                 sym_enabled[i]    = (i < 8) ? 1'b1 : 1'b0;
                 sym_kill[i]       = 1'b0;
                 sym_mode[i]       = 2'd2;
@@ -97,9 +143,28 @@ module symbol_lut (
         end else begin
             if (cfg_sym_we) begin
                 if (cfg_sym_sec_id != 32'd0) begin
-                    lut_valid[wr_hash_w]  <= 1'b1;
-                    lut_sec_id[wr_hash_w] <= cfg_sym_sec_id;
-                    lut_slot[wr_hash_w]   <= cfg_sym_slot;
+                    case (wr_way_w)
+                        2'd0: begin
+                            lut_valid0[wr_hash_w]  <= 1'b1;
+                            lut_sec_id0[wr_hash_w] <= cfg_sym_sec_id;
+                            lut_slot0[wr_hash_w]   <= cfg_sym_slot;
+                        end
+                        2'd1: begin
+                            lut_valid1[wr_hash_w]  <= 1'b1;
+                            lut_sec_id1[wr_hash_w] <= cfg_sym_sec_id;
+                            lut_slot1[wr_hash_w]   <= cfg_sym_slot;
+                        end
+                        2'd2: begin
+                            lut_valid2[wr_hash_w]  <= 1'b1;
+                            lut_sec_id2[wr_hash_w] <= cfg_sym_sec_id;
+                            lut_slot2[wr_hash_w]   <= cfg_sym_slot;
+                        end
+                        default: begin
+                            lut_valid3[wr_hash_w]  <= 1'b1;
+                            lut_sec_id3[wr_hash_w] <= cfg_sym_sec_id;
+                            lut_slot3[wr_hash_w]   <= cfg_sym_slot;
+                        end
+                    endcase
                 end
                 sym_enabled[cfg_sym_slot]    <= cfg_sym_enabled;
                 sym_kill[cfg_sym_slot]       <= cfg_sym_kill;
@@ -111,9 +176,12 @@ module symbol_lut (
                 sym_opt_delta[cfg_sym_slot]  <= cfg_sym_opt_delta;
             end
 
-            if (lookup_req && lut_valid[rd_hash_w] && (lut_sec_id[rd_hash_w] == lookup_sec_id)) begin
-                lookup_hit    <= 1'b1;
-                lookup_sym_id <= lut_slot[rd_hash_w];
+            if (lookup_req && (rd_hit0_w || rd_hit1_w || rd_hit2_w || rd_hit3_w)) begin
+                lookup_hit <= 1'b1;
+                if (rd_hit0_w)      lookup_sym_id <= lut_slot0[rd_hash_w];
+                else if (rd_hit1_w) lookup_sym_id <= lut_slot1[rd_hash_w];
+                else if (rd_hit2_w) lookup_sym_id <= lut_slot2[rd_hash_w];
+                else                lookup_sym_id <= lut_slot3[rd_hash_w];
             end else begin
                 lookup_hit    <= 1'b0;
                 lookup_sym_id <= 10'd0;
