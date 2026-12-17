@@ -305,7 +305,7 @@ module nanowire_bram_core
     logic               s4_live_cxl_bid_w, s4_live_cxl_ask_w;
 
     logic               s4_valid;
-    logic [9:0]         s4_sym;
+    (* max_fanout = 32 *) logic [9:0] s4_sym;
     logic               s4_cxl_bid, s4_cxl_ask;
     logic               s4_sh_cxl_bid, s4_sh_cxl_ask;
     logic signed [15:0] s4_ml_score;
@@ -466,6 +466,9 @@ module nanowire_bram_core
     logic [1:0]  st_bid_wdata, st_ask_wdata;
     logic [31:0] tx_hw_cxl_oid_r;
 
+    wire signed [16:0] bid_lvs_rem_w = {bram_bid_lvs[ord_sym_id][15], bram_bid_lvs[ord_sym_id]} - {exch_rpt_fill_qty[15], exch_rpt_fill_qty};
+    wire signed [16:0] ask_lvs_rem_w = {bram_ask_lvs[ord_sym_id][15], bram_ask_lvs[ord_sym_id]} - {exch_rpt_fill_qty[15], exch_rpt_fill_qty};
+
     assign csr_kill_pulse_w = cfg_sym_we && cfg_sym_kill && (global_op_mode != 2'd0) && !global_kill_switch;
 
     always_comb begin
@@ -493,7 +496,7 @@ module nanowire_bram_core
         end else if (exch_rpt_valid && !exch_rpt_side &&
                      (bram_bid_state[ord_sym_id] != ORD_EMPTY) &&
                      (bram_bid_oid[ord_sym_id] == exch_rpt_order_id) &&
-                     (((exch_rpt_type == RPT_FILL) && (exch_rpt_fill_qty >= bram_bid_lvs[ord_sym_id])) ||
+                     (((exch_rpt_type == RPT_FILL) && (bid_lvs_rem_w <= 17'sd0)) ||
                       (exch_rpt_type == RPT_CXL_ACK) || (exch_rpt_type == RPT_CXL_REJ))) begin
             st_bid_we    = 1'b1;
             st_bid_waddr = ord_sym_id;
@@ -521,7 +524,7 @@ module nanowire_bram_core
         end else if (exch_rpt_valid && exch_rpt_side &&
                      (bram_ask_state[ord_sym_id] != ORD_EMPTY) &&
                      (bram_ask_oid[ord_sym_id] == exch_rpt_order_id) &&
-                     (((exch_rpt_type == RPT_FILL) && (exch_rpt_fill_qty >= bram_ask_lvs[ord_sym_id])) ||
+                     (((exch_rpt_type == RPT_FILL) && (ask_lvs_rem_w <= 17'sd0)) ||
                       (exch_rpt_type == RPT_CXL_ACK) || (exch_rpt_type == RPT_CXL_REJ))) begin
             st_ask_we    = 1'b1;
             st_ask_waddr = ord_sym_id;
@@ -595,38 +598,17 @@ module nanowire_bram_core
                 end
             end
 
-            // 2. Client Cancel
-            if (cli_cxl_valid) begin
-                if (!cli_side && (bram_bid_state[ord_sym_id] != ORD_EMPTY) && (bram_bid_oid[ord_sym_id] == cli_order_id)) begin
-                    bram_bid_lvs[ord_sym_id]   <= 16'sd0;
-                end else if (cli_side && (bram_ask_state[ord_sym_id] != ORD_EMPTY) && (bram_ask_oid[ord_sym_id] == cli_order_id)) begin
-                    bram_ask_lvs[ord_sym_id]   <= 16'sd0;
-                end
-            end
-
-            // 3. Exchange Execution Reports
+            // 2. Exchange Execution Reports (single write port on bram_bid_lvs / bram_ask_lvs)
             if (exch_rpt_valid) begin
                 if (!exch_rpt_side && (bram_bid_state[ord_sym_id] != ORD_EMPTY) && (bram_bid_oid[ord_sym_id] == exch_rpt_order_id)) begin
                     if (exch_rpt_type == RPT_FILL) begin
                         bram_cur_pos[ord_sym_id] <= clamp_s16(32'(bram_cur_pos[ord_sym_id]) + 32'(exch_rpt_fill_qty));
-                        if (exch_rpt_fill_qty >= bram_bid_lvs[ord_sym_id]) begin
-                            bram_bid_lvs[ord_sym_id]   <= 16'sd0;
-                        end else begin
-                            bram_bid_lvs[ord_sym_id] <= bram_bid_lvs[ord_sym_id] - exch_rpt_fill_qty;
-                        end
-                    end else if (exch_rpt_type == RPT_CXL_ACK || exch_rpt_type == RPT_CXL_REJ) begin
-                        bram_bid_lvs[ord_sym_id]   <= 16'sd0;
+                        bram_bid_lvs[ord_sym_id] <= (bid_lvs_rem_w <= 17'sd0) ? 16'sd0 : 16'(bid_lvs_rem_w);
                     end
                 end else if (exch_rpt_side && (bram_ask_state[ord_sym_id] != ORD_EMPTY) && (bram_ask_oid[ord_sym_id] == exch_rpt_order_id)) begin
                     if (exch_rpt_type == RPT_FILL) begin
                         bram_cur_pos[ord_sym_id] <= clamp_s16(32'(bram_cur_pos[ord_sym_id]) - 32'(exch_rpt_fill_qty));
-                        if (exch_rpt_fill_qty >= bram_ask_lvs[ord_sym_id]) begin
-                            bram_ask_lvs[ord_sym_id]   <= 16'sd0;
-                        end else begin
-                            bram_ask_lvs[ord_sym_id] <= bram_ask_lvs[ord_sym_id] - exch_rpt_fill_qty;
-                        end
-                    end else if (exch_rpt_type == RPT_CXL_ACK || exch_rpt_type == RPT_CXL_REJ) begin
-                        bram_ask_lvs[ord_sym_id]   <= 16'sd0;
+                        bram_ask_lvs[ord_sym_id] <= (ask_lvs_rem_w <= 17'sd0) ? 16'sd0 : 16'(ask_lvs_rem_w);
                     end
                 end
             end

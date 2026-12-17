@@ -12,7 +12,7 @@ module wire_parser (
     input  logic [63:0]        ptp_ts_ns,
 
     // Decoded 1-Cycle Pulses & Payload
-    output logic [9:0]         out_symbol_id,
+    (* max_fanout = 32 *) output logic [9:0] out_symbol_id,
     output logic [63:0]        out_ptp_ts_ns,
 
     output logic               md_valid,
