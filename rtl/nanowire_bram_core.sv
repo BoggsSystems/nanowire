@@ -129,9 +129,11 @@ module nanowire_bram_core
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+`ifndef SYNTHESIS
             /* verilator lint_off BLKSEQ */
             for (int i = 0; i < MAX_SYMS; i++) bram_prev_mid[i] = 16'sd0;
             /* verilator lint_on BLKSEQ */
+`endif
             s1_valid      <= 1'b0;
             s1_sym        <= 10'd0;
             s1_bid_px     <= 16'sd0; s1_bid_qty    <= 16'sd0;
@@ -188,6 +190,7 @@ module nanowire_bram_core
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+`ifndef SYNTHESIS
             /* verilator lint_off BLKSEQ */
             for (int i = 0; i < MAX_SYMS; i++) begin
                 bram_ofi_acc[i] = 32'sd0;
@@ -195,6 +198,7 @@ module nanowire_bram_core
                 bram_liq_acc[i] = 32'sd0;
             end
             /* verilator lint_on BLKSEQ */
+`endif
             s2_valid     <= 1'b0;
             s2_sym       <= 10'd0;
             s2_f0 <= 16'sd0; s2_f1 <= 16'sd0; s2_f2 <= 16'sd0;
@@ -431,33 +435,113 @@ module nanowire_bram_core
     logic [31:0] bram_last_cxl_bid    [MAX_SYMS];
     logic [31:0] bram_last_cxl_ask    [MAX_SYMS];
 
+    initial begin
+        for (int i = 0; i < MAX_SYMS; i++) begin
+            bram_prev_mid[i]     = 16'sd0;
+            bram_ofi_acc[i]      = 32'sd0;
+            bram_vol_acc[i]      = 32'sd0;
+            bram_liq_acc[i]      = 32'sd0;
+            bram_rate_sr[i]      = 16'd0;
+            bram_cur_pos[i]      = 16'sd0;
+            bram_bid_state[i]    = ORD_EMPTY;
+            bram_ask_state[i]    = ORD_EMPTY;
+            bram_bid_oid[i]      = 32'd0;
+            bram_ask_oid[i]      = 32'd0;
+            bram_bid_lvs[i]      = 16'sd0;
+            bram_ask_lvs[i]      = 16'sd0;
+            bram_bid_cxl[i]      = 64'd0;
+            bram_ask_cxl[i]      = 64'd0;
+            bram_last_cxl_bid[i] = 32'd0;
+            bram_last_cxl_ask[i] = 32'd0;
+        end
+    end
+
     logic        csr_kill_pulse_w;
+    logic        use_csr_kill_w;
     logic        fire_bid_w, fire_ask_w;
     logic [9:0]  fire_sym_w;
     logic        absorb_w;
+    logic        st_bid_we, st_ask_we;
+    logic [9:0]  st_bid_waddr, st_ask_waddr;
+    logic [1:0]  st_bid_wdata, st_ask_wdata;
+    logic [31:0] tx_hw_cxl_oid_r;
 
     assign csr_kill_pulse_w = cfg_sym_we && cfg_sym_kill && (global_op_mode != 2'd0) && !global_kill_switch;
 
     always_comb begin
-        fire_sym_w = s4_sym;
-        fire_bid_w = s4_cxl_bid && (bram_bid_state[s4_sym] == ORD_LIVE) &&
-                     !(exch_rpt_valid && (ord_sym_id == s4_sym) && !exch_rpt_side && (exch_rpt_order_id == bram_bid_oid[s4_sym]));
-        fire_ask_w = s4_cxl_ask && (bram_ask_state[s4_sym] == ORD_LIVE) &&
-                     !(exch_rpt_valid && (ord_sym_id == s4_sym) &&  exch_rpt_side && (exch_rpt_order_id == bram_ask_oid[s4_sym]));
-
-        if (!fire_bid_w && !fire_ask_w && csr_kill_pulse_w) begin
-            fire_sym_w = cfg_sym_slot;
-            fire_bid_w = (bram_bid_state[cfg_sym_slot] == ORD_LIVE);
-            fire_ask_w = (bram_ask_state[cfg_sym_slot] == ORD_LIVE);
-        end
+        // Registered priority select breaks serial 2-LUTRAM lookup chain
+        use_csr_kill_w = !(s4_cxl_bid || s4_cxl_ask) && csr_kill_pulse_w;
+        fire_sym_w     = use_csr_kill_w ? cfg_sym_slot : s4_sym;
+        fire_bid_w     = (use_csr_kill_w ? 1'b1 : s4_cxl_bid) && (bram_bid_state[fire_sym_w] == ORD_LIVE) &&
+                         !(exch_rpt_valid && (ord_sym_id == fire_sym_w) && !exch_rpt_side && (exch_rpt_order_id == bram_bid_oid[fire_sym_w]));
+        fire_ask_w     = (use_csr_kill_w ? 1'b1 : s4_cxl_ask) && (bram_ask_state[fire_sym_w] == ORD_LIVE) &&
+                         !(exch_rpt_valid && (ord_sym_id == fire_sym_w) &&  exch_rpt_side && (exch_rpt_order_id == bram_ask_oid[fire_sym_w]));
 
         absorb_w = exch_rpt_valid && (exch_rpt_type == RPT_CXL_REJ) && (exch_rpt_order_id != 32'd0) &&
-                   ((!exch_rpt_side && (exch_rpt_order_id == bram_last_cxl_bid[ord_sym_id])) ||
+                   ((tx_hw_cxl_valid && (ord_sym_id == tx_hw_cxl_sym) && (exch_rpt_side == tx_hw_cxl_side) && (exch_rpt_order_id == tx_hw_cxl_oid_r)) ||
+                    (!exch_rpt_side && (exch_rpt_order_id == bram_last_cxl_bid[ord_sym_id])) ||
                     ( exch_rpt_side && (exch_rpt_order_id == bram_last_cxl_ask[ord_sym_id])));
+
+        // Single arbitrated write port for bram_bid_state (enables LUTRAM inference)
+        st_bid_we    = 1'b0;
+        st_bid_waddr = ord_sym_id;
+        st_bid_wdata = ORD_EMPTY;
+        if (fire_bid_w) begin
+            st_bid_we    = 1'b1;
+            st_bid_waddr = fire_sym_w;
+            st_bid_wdata = ORD_PENDING_CXL;
+        end else if (exch_rpt_valid && !exch_rpt_side &&
+                     (bram_bid_state[ord_sym_id] != ORD_EMPTY) &&
+                     (bram_bid_oid[ord_sym_id] == exch_rpt_order_id) &&
+                     (((exch_rpt_type == RPT_FILL) && (exch_rpt_fill_qty >= bram_bid_lvs[ord_sym_id])) ||
+                      (exch_rpt_type == RPT_CXL_ACK) || (exch_rpt_type == RPT_CXL_REJ))) begin
+            st_bid_we    = 1'b1;
+            st_bid_waddr = ord_sym_id;
+            st_bid_wdata = ORD_EMPTY;
+        end else if (cli_cxl_valid && !cli_side &&
+                     (bram_bid_state[ord_sym_id] != ORD_EMPTY) &&
+                     (bram_bid_oid[ord_sym_id] == cli_order_id)) begin
+            st_bid_we    = 1'b1;
+            st_bid_waddr = ord_sym_id;
+            st_bid_wdata = ORD_EMPTY;
+        end else if (cli_new_valid && !cli_side) begin
+            st_bid_we    = 1'b1;
+            st_bid_waddr = ord_sym_id;
+            st_bid_wdata = ORD_LIVE;
+        end
+
+        // Single arbitrated write port for bram_ask_state (enables LUTRAM inference)
+        st_ask_we    = 1'b0;
+        st_ask_waddr = ord_sym_id;
+        st_ask_wdata = ORD_EMPTY;
+        if (!fire_bid_w && fire_ask_w) begin
+            st_ask_we    = 1'b1;
+            st_ask_waddr = fire_sym_w;
+            st_ask_wdata = ORD_PENDING_CXL;
+        end else if (exch_rpt_valid && exch_rpt_side &&
+                     (bram_ask_state[ord_sym_id] != ORD_EMPTY) &&
+                     (bram_ask_oid[ord_sym_id] == exch_rpt_order_id) &&
+                     (((exch_rpt_type == RPT_FILL) && (exch_rpt_fill_qty >= bram_ask_lvs[ord_sym_id])) ||
+                      (exch_rpt_type == RPT_CXL_ACK) || (exch_rpt_type == RPT_CXL_REJ))) begin
+            st_ask_we    = 1'b1;
+            st_ask_waddr = ord_sym_id;
+            st_ask_wdata = ORD_EMPTY;
+        end else if (cli_cxl_valid && cli_side &&
+                     (bram_ask_state[ord_sym_id] != ORD_EMPTY) &&
+                     (bram_ask_oid[ord_sym_id] == cli_order_id)) begin
+            st_ask_we    = 1'b1;
+            st_ask_waddr = ord_sym_id;
+            st_ask_wdata = ORD_EMPTY;
+        end else if (cli_new_valid && cli_side) begin
+            st_ask_we    = 1'b1;
+            st_ask_waddr = ord_sym_id;
+            st_ask_wdata = ORD_LIVE;
+        end
     end
 
     always_ff @(posedge clk) begin
         if (!rst_n || session_reset) begin
+`ifndef SYNTHESIS
             /* verilator lint_off BLKSEQ */
             for (int i = 0; i < MAX_SYMS; i++) begin
                 bram_bid_state[i]    = ORD_EMPTY;
@@ -473,11 +557,13 @@ module nanowire_bram_core
                 if (!rst_n) bram_cur_pos[i] = 16'sd0;
             end
             /* verilator lint_on BLKSEQ */
+`endif
             tx_hw_cxl_valid <= 1'b0;
             tx_hw_cxl_sym   <= 10'd0;
             tx_hw_cxl_side  <= 1'b0;
             tx_hw_cxl_frame <= 64'd0;
             tx_hw_cxl_seq   <= 32'd0;
+            tx_hw_cxl_oid_r <= 32'd0;
             tcp_seq_offset  <= 32'd0;
             absorb_cxl_rej  <= 1'b0;
             shadow_cxl_evt  <= 1'b0;
@@ -499,12 +585,10 @@ module nanowire_bram_core
             // 1. Client New Order
             if (cli_new_valid) begin
                 if (!cli_side) begin
-                    bram_bid_state[ord_sym_id] <= ORD_LIVE;
                     bram_bid_oid[ord_sym_id]   <= cli_order_id;
                     bram_bid_lvs[ord_sym_id]   <= cli_qty;
                     bram_bid_cxl[ord_sym_id]   <= {15'h434E, cli_price, 1'b0, cli_order_id};
                 end else begin
-                    bram_ask_state[ord_sym_id] <= ORD_LIVE;
                     bram_ask_oid[ord_sym_id]   <= cli_order_id;
                     bram_ask_lvs[ord_sym_id]   <= cli_qty;
                     bram_ask_cxl[ord_sym_id]   <= {15'h434E, cli_price, 1'b1, cli_order_id};
@@ -514,10 +598,8 @@ module nanowire_bram_core
             // 2. Client Cancel
             if (cli_cxl_valid) begin
                 if (!cli_side && (bram_bid_state[ord_sym_id] != ORD_EMPTY) && (bram_bid_oid[ord_sym_id] == cli_order_id)) begin
-                    bram_bid_state[ord_sym_id] <= ORD_EMPTY;
                     bram_bid_lvs[ord_sym_id]   <= 16'sd0;
                 end else if (cli_side && (bram_ask_state[ord_sym_id] != ORD_EMPTY) && (bram_ask_oid[ord_sym_id] == cli_order_id)) begin
-                    bram_ask_state[ord_sym_id] <= ORD_EMPTY;
                     bram_ask_lvs[ord_sym_id]   <= 16'sd0;
                 end
             end
@@ -528,26 +610,22 @@ module nanowire_bram_core
                     if (exch_rpt_type == RPT_FILL) begin
                         bram_cur_pos[ord_sym_id] <= clamp_s16(32'(bram_cur_pos[ord_sym_id]) + 32'(exch_rpt_fill_qty));
                         if (exch_rpt_fill_qty >= bram_bid_lvs[ord_sym_id]) begin
-                            bram_bid_state[ord_sym_id] <= ORD_EMPTY;
                             bram_bid_lvs[ord_sym_id]   <= 16'sd0;
                         end else begin
                             bram_bid_lvs[ord_sym_id] <= bram_bid_lvs[ord_sym_id] - exch_rpt_fill_qty;
                         end
                     end else if (exch_rpt_type == RPT_CXL_ACK || exch_rpt_type == RPT_CXL_REJ) begin
-                        bram_bid_state[ord_sym_id] <= ORD_EMPTY;
                         bram_bid_lvs[ord_sym_id]   <= 16'sd0;
                     end
                 end else if (exch_rpt_side && (bram_ask_state[ord_sym_id] != ORD_EMPTY) && (bram_ask_oid[ord_sym_id] == exch_rpt_order_id)) begin
                     if (exch_rpt_type == RPT_FILL) begin
                         bram_cur_pos[ord_sym_id] <= clamp_s16(32'(bram_cur_pos[ord_sym_id]) - 32'(exch_rpt_fill_qty));
                         if (exch_rpt_fill_qty >= bram_ask_lvs[ord_sym_id]) begin
-                            bram_ask_state[ord_sym_id] <= ORD_EMPTY;
                             bram_ask_lvs[ord_sym_id]   <= 16'sd0;
                         end else begin
                             bram_ask_lvs[ord_sym_id] <= bram_ask_lvs[ord_sym_id] - exch_rpt_fill_qty;
                         end
                     end else if (exch_rpt_type == RPT_CXL_ACK || exch_rpt_type == RPT_CXL_REJ) begin
-                        bram_ask_state[ord_sym_id] <= ORD_EMPTY;
                         bram_ask_lvs[ord_sym_id]   <= 16'sd0;
                     end
                 end
@@ -555,8 +633,7 @@ module nanowire_bram_core
 
             // 4. Fire Pre-Staged Hardware Cancel
             if (fire_bid_w) begin
-                bram_bid_state[fire_sym_w]    <= ORD_PENDING_CXL;
-                bram_last_cxl_bid[fire_sym_w] <= bram_bid_oid[fire_sym_w];
+                tx_hw_cxl_oid_r               <= bram_bid_oid[fire_sym_w];
                 tx_hw_cxl_valid               <= 1'b1;
                 tx_hw_cxl_sym                 <= fire_sym_w;
                 tx_hw_cxl_side                <= 1'b0;
@@ -564,8 +641,7 @@ module nanowire_bram_core
                 tx_hw_cxl_seq                 <= tcp_seq_offset + 32'd1;
                 tcp_seq_offset                <= tcp_seq_offset + 32'd1;
             end else if (fire_ask_w) begin
-                bram_ask_state[fire_sym_w]    <= ORD_PENDING_CXL;
-                bram_last_cxl_ask[fire_sym_w] <= bram_ask_oid[fire_sym_w];
+                tx_hw_cxl_oid_r               <= bram_ask_oid[fire_sym_w];
                 tx_hw_cxl_valid               <= 1'b1;
                 tx_hw_cxl_sym                 <= fire_sym_w;
                 tx_hw_cxl_side                <= 1'b1;
@@ -573,6 +649,14 @@ module nanowire_bram_core
                 tx_hw_cxl_seq                 <= tcp_seq_offset + 32'd1;
                 tcp_seq_offset                <= tcp_seq_offset + 32'd1;
             end
+
+            // 5. Single arbitrated LUTRAM write per side
+            if (st_bid_we) bram_bid_state[st_bid_waddr] <= st_bid_wdata;
+            if (st_ask_we) bram_ask_state[st_ask_waddr] <= st_ask_wdata;
+
+            // 6. Registered last-cancel OID LUTRAM writeback (decoupled from Stage 5 fire path)
+            if (tx_hw_cxl_valid && !tx_hw_cxl_side) bram_last_cxl_bid[tx_hw_cxl_sym] <= tx_hw_cxl_oid_r;
+            if (tx_hw_cxl_valid &&  tx_hw_cxl_side) bram_last_cxl_ask[tx_hw_cxl_sym] <= tx_hw_cxl_oid_r;
         end
     end
 

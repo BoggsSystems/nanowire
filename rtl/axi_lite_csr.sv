@@ -89,10 +89,6 @@ module axi_lite_csr
     input  logic [63:0]        last_ptp_ts_ns
 );
 
-    // Unused byte-lane signals for 32-bit aligned CSRs
-    logic _unused_ok;
-    assign _unused_ok = &{1'b0, s_axi_awaddr[1:0], s_axi_araddr[1:0], s_axi_wstrb, wr_addr_w[1:0]};
-
     // -------------------------------------------------------------------------
     // AXI4-Lite Write & Read FSM (s_axi_aclk domain)
     // -------------------------------------------------------------------------
@@ -183,6 +179,10 @@ module axi_lite_csr
     wire wr_fire_w = (aw_latched || s_axi_awvalid) && (w_latched || s_axi_wvalid) && !s_axi_bvalid;
     wire [11:0] wr_addr_w = aw_latched ? aw_addr_r : s_axi_awaddr;
     wire [31:0] wr_data_w = w_latched  ? w_data_r  : s_axi_wdata;
+
+    // Unused byte-lane signals for 32-bit aligned CSRs
+    logic _unused_ok;
+    assign _unused_ok = &{1'b0, s_axi_awaddr[1:0], s_axi_araddr[1:0], s_axi_wstrb, wr_addr_w[1:0]};
 
     always_ff @(posedge s_axi_aclk) begin
         if (!s_axi_aresetn) begin

@@ -54,11 +54,28 @@ module symbol_lut (
         return sid[9:0] ^ sid[19:10] ^ sid[29:20] ^ {8'd0, sid[31:30]};
     endfunction
 
+    initial begin
+        for (int i = 0; i < MAX_SYMS; i++) begin
+            lut_valid[i]      = (i < 8) ? 1'b1 : 1'b0;
+            lut_sec_id[i]     = 32'(i);
+            lut_slot[i]       = 10'(i);
+            sym_enabled[i]    = (i < 8) ? 1'b1 : 1'b0;
+            sym_kill[i]       = 1'b0;
+            sym_mode[i]       = 2'd2;
+            sym_skew_shift[i] = 4'd0;
+            sym_max_pos[i]    = 16'd0;
+            sym_group_id[i]   = 6'd0;
+            sym_opt_role[i]   = 2'd0;
+            sym_opt_delta[i]  = 8'd0;
+        end
+    end
+
     wire [9:0] wr_hash_w = hash_sec_id(cfg_sym_sec_id);
     wire [9:0] rd_hash_w = hash_sec_id(lookup_sec_id);
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
+`ifndef SYNTHESIS
             /* verilator lint_off BLKSEQ */
             for (int i = 0; i < MAX_SYMS; i++) begin
                 lut_valid[i]      = (i < 8) ? 1'b1 : 1'b0;
@@ -74,6 +91,7 @@ module symbol_lut (
                 sym_opt_delta[i]  = 8'd0;
             end
             /* verilator lint_on BLKSEQ */
+`endif
             lookup_hit    <= 1'b0;
             lookup_sym_id <= 10'd0;
         end else begin
