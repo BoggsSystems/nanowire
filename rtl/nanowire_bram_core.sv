@@ -458,6 +458,8 @@ module nanowire_bram_core
 
     logic        csr_kill_pulse_w;
     logic        use_csr_kill_w;
+    logic        csr_kill_pulse_r;
+    logic [9:0]  cfg_sym_slot_r;
     logic        fire_bid_w, fire_ask_w;
     logic [9:0]  fire_sym_w;
     logic        absorb_w;
@@ -472,9 +474,9 @@ module nanowire_bram_core
     assign csr_kill_pulse_w = cfg_sym_we && cfg_sym_kill && (global_op_mode != 2'd0) && !global_kill_switch;
 
     always_comb begin
-        // Registered priority select breaks serial 2-LUTRAM lookup chain
-        use_csr_kill_w = !(s4_cxl_bid || s4_cxl_ask) && csr_kill_pulse_w;
-        fire_sym_w     = use_csr_kill_w ? cfg_sym_slot : s4_sym;
+        // Registered priority select + local CSR pipeline breaks cross-module LUTRAM WE path
+        use_csr_kill_w = !(s4_cxl_bid || s4_cxl_ask) && csr_kill_pulse_r;
+        fire_sym_w     = use_csr_kill_w ? cfg_sym_slot_r : s4_sym;
         fire_bid_w     = (use_csr_kill_w ? 1'b1 : s4_cxl_bid) && (bram_bid_state[fire_sym_w] == ORD_LIVE) &&
                          !(exch_rpt_valid && (ord_sym_id == fire_sym_w) && !exch_rpt_side && (exch_rpt_order_id == bram_bid_oid[fire_sym_w]));
         fire_ask_w     = (use_csr_kill_w ? 1'b1 : s4_cxl_ask) && (bram_ask_state[fire_sym_w] == ORD_LIVE) &&
@@ -561,8 +563,10 @@ module nanowire_bram_core
             end
             /* verilator lint_on BLKSEQ */
 `endif
-            tx_hw_cxl_valid <= 1'b0;
-            tx_hw_cxl_sym   <= 10'd0;
+            tx_hw_cxl_valid  <= 1'b0;
+            tx_hw_cxl_sym    <= 10'd0;
+            csr_kill_pulse_r <= 1'b0;
+            cfg_sym_slot_r   <= 10'd0;
             tx_hw_cxl_side  <= 1'b0;
             tx_hw_cxl_frame <= 64'd0;
             tx_hw_cxl_seq   <= 32'd0;
@@ -576,6 +580,8 @@ module nanowire_bram_core
             evt_cur_pos     <= 16'sd0;
             evt_bank_epoch  <= 1'b0;
         end else begin
+            csr_kill_pulse_r <= csr_kill_pulse_w;
+            cfg_sym_slot_r   <= cfg_sym_slot;
             tx_hw_cxl_valid <= 1'b0;
             absorb_cxl_rej  <= absorb_w;
             shadow_cxl_evt  <= s4_valid && (s4_sh_cxl_bid || s4_sh_cxl_ask);

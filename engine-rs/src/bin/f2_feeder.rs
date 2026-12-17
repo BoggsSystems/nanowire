@@ -140,6 +140,8 @@ impl ShadowAuditLogger {
         p99_ns: u64,
         kms_key_id: Option<&str>,
         s3_worm_uri: Option<&str>,
+        worm_mode: &str,
+        worm_retain_until: Option<&str>,
     ) -> std::io::Result<()> {
         self.writer.flush()?;
         drop(self.writer);
@@ -185,7 +187,32 @@ impl ShadowAuditLogger {
         }
 
         if let Some(s3_base) = s3_worm_uri {
-            let base = s3_base.trim_end_matches('/');
+            let retain_until = match worm_retain_until {
+                Some(ts) => ts.to_string(),
+                None => {
+                    let out = Command::new("date")
+                        .args(["-u", "-v+1d", "+%Y-%m-%dT%H:%M:%SZ"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .or_else(|| {
+                            Command::new("date")
+                                .args(["-u", "-d", "+1 day", "+%Y-%m-%dT%H:%M:%SZ"])
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success())
+                        });
+                    match out {
+                        Some(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+                        None => "2026-12-20T00:00:00Z".to_string(),
+                    }
+                }
+            };
+            let stripped = s3_base.trim_start_matches("s3://").trim_end_matches('/');
+            let (bucket, prefix) = match stripped.find('/') {
+                Some(idx) => (&stripped[..idx], &stripped[idx + 1..]),
+                None => (stripped, ""),
+            };
             let mut files = vec![self.path.clone(), manifest_path.clone()];
             if let Some(sp) = sig_path_opt {
                 files.push(sp);
@@ -195,20 +222,28 @@ impl ShadowAuditLogger {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("audit.bin");
-                let dest = format!("{}/{}", base, fname);
+                let key = if prefix.is_empty() {
+                    fname.to_string()
+                } else {
+                    format!("{}/{}", prefix, fname)
+                };
                 let cp_out = Command::new("aws")
                     .args([
-                        "s3", "cp", &f, &dest,
-                        "--object-lock-mode", "COMPLIANCE",
+                        "s3api", "put-object",
+                        "--bucket", bucket,
+                        "--key", &key,
+                        "--body", &f,
+                        "--object-lock-mode", worm_mode,
+                        "--object-lock-retain-until-date", &retain_until,
                     ])
                     .output()?;
                 if !cp_out.status.success() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Other,
-                        format!("aws s3 cp failed: {}", String::from_utf8_lossy(&cp_out.stderr)),
+                        format!("aws s3api put-object failed: {}", String::from_utf8_lossy(&cp_out.stderr)),
                     ));
                 }
-                println!("S3_WORM_ARCHIVED: {}", dest);
+                println!("S3_WORM_ARCHIVED: s3://{}/{} (mode={}, retain_until={})", bucket, key, worm_mode, retain_until);
             }
         }
         Ok(())
@@ -359,6 +394,8 @@ fn run_benchmark(
     model_crc16: &str,
     kms_key_id: Option<&str>,
     s3_worm_uri: Option<&str>,
+    worm_mode: &str,
+    worm_retain_until: Option<&str>,
 ) {
     assert_eq!(
         sha256_hex(b"abc"),
@@ -419,7 +456,7 @@ fn run_benchmark(
         logger.record_oe_frame(f0.0, f0.1).expect("failed to write 0xC1 record");
         logger.record_oe_frame(f1.0, f1.1).expect("failed to write 0xC2 record");
         logger
-            .finish(ticks as u64, p50, p99, kms_key_id, s3_worm_uri)
+            .finish(ticks as u64, p50, p99, kms_key_id, s3_worm_uri, worm_mode, worm_retain_until)
             .expect("failed to finalize shadow audit manifest");
     }
 }
@@ -433,6 +470,8 @@ fn run_xdma(
     model_crc16: &str,
     kms_key_id: Option<&str>,
     s3_worm_uri: Option<&str>,
+    worm_mode: &str,
+    worm_retain_until: Option<&str>,
 ) -> std::io::Result<()> {
     let mut h2c = OpenOptions::new().write(true).open(h2c_path)?;
     let mut c2h = OpenOptions::new().read(true).open(c2h_path)?;
@@ -469,9 +508,247 @@ fn run_xdma(
         }
     }
     if let Some(l) = logger {
-        l.finish(count as u64, 0, 0, kms_key_id, s3_worm_uri)?;
+        l.finish(count as u64, 0, 0, kms_key_id, s3_worm_uri, worm_mode, worm_retain_until)?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod bar4_sysfs {
+    use super::*;
+    use std::os::unix::io::AsRawFd;
+
+    extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut u8;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+
+    const PROT_READ_WRITE: i32 = 0x3;
+    const MAP_SHARED: i32 = 0x1;
+
+    fn discover_f2_pci() -> std::io::Result<String> {
+        for entry in fs::read_dir("/sys/bus/pci/devices")? {
+            let entry = entry?;
+            let p = entry.path();
+            let v = fs::read_to_string(p.join("vendor")).unwrap_or_default();
+            let d = fs::read_to_string(p.join("device")).unwrap_or_default();
+            if v.trim() == "0x1d0f" && d.trim() == "0xf010" {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    return Ok(name.to_string());
+                }
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No AWS F2 FPGA (0x1d0f:0xf010) found in /sys/bus/pci/devices",
+        ))
+    }
+
+    #[inline(always)]
+    unsafe fn bar_read32(base: *mut u8, off: usize) -> u32 {
+        std::ptr::read_volatile(base.add(off) as *const u32)
+    }
+
+    #[inline(always)]
+    unsafe fn bar_write32(base: *mut u8, off: usize, val: u32) {
+        std::ptr::write_volatile(base.add(off) as *mut u32, val);
+    }
+
+    #[inline(always)]
+    unsafe fn bar_write_beat512(base: *mut u8, off: usize, beat: &DmaBeat512) {
+        let words = beat.bytes.as_ptr() as *const u64;
+        let dst = base.add(off) as *mut u64;
+        for w in 0..8 {
+            std::ptr::write_volatile(dst.add(w), *words.add(w));
+        }
+    }
+
+    pub fn run_bar4(
+        pci_dev: Option<&str>,
+        ticks: usize,
+        audit_out: Option<&str>,
+        agfi_id: &str,
+        model_crc16: &str,
+        kms_key_id: Option<&str>,
+        s3_worm_uri: Option<&str>,
+        worm_mode: &str,
+        worm_retain_until: Option<&str>,
+    ) -> std::io::Result<()> {
+        let dev = match pci_dev {
+            Some(d) => d.to_string(),
+            None => discover_f2_pci()?,
+        };
+        let sys_dir = format!("/sys/bus/pci/devices/{}", dev);
+        let r0_file = OpenOptions::new().read(true).write(true).open(format!("{}/resource0", sys_dir))?;
+        let r4_path = if std::path::Path::new(&format!("{}/resource4_wc", sys_dir)).exists() {
+            format!("{}/resource4_wc", sys_dir)
+        } else {
+            format!("{}/resource4", sys_dir)
+        };
+        let r4_file = OpenOptions::new().read(true).write(true).open(&r4_path)?;
+
+        let map_len = 64 * 1024;
+        let bar0 = unsafe { mmap(std::ptr::null_mut(), map_len, PROT_READ_WRITE, MAP_SHARED, r0_file.as_raw_fd(), 0) };
+        if bar0 as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let bar4 = unsafe { mmap(std::ptr::null_mut(), map_len, PROT_READ_WRITE, MAP_SHARED, r4_file.as_raw_fd(), 0) };
+        if bar4 as isize == -1 {
+            unsafe { munmap(bar0, map_len) };
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let ocl_magic = unsafe { bar_read32(bar0, 0x1030) };
+        let pcis_magic = unsafe { bar_read32(bar4, 0x1000) };
+        if ocl_magic != 0x4E574632 || pcis_magic != 0x4E57444D {
+            unsafe { munmap(bar4, map_len); munmap(bar0, map_len); }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Unexpected magic on {}: OCL=0x{:08X} PCIS=0x{:08X}", dev, ocl_magic, pcis_magic),
+            ));
+        }
+        println!("F2_BAR4_READY: dev={} OCL=0x{:08X} PCIS=0x{:08X}", dev, ocl_magic, pcis_magic);
+
+        // Configure FULL_SHIELD, stage/commit/swap Bank 1, provision NVDA Slot 10
+        unsafe {
+            bar_write32(bar0, 0x0000, 0x00000002);
+            for idx in 0..4u32 {
+                let sel = (4 << 9) | (4 << 6) | (4 << 3) | ((idx & 3) << 1) | 1;
+                bar_write32(bar0, 0x0024, sel);
+                bar_write32(bar0, 0x0028, (((-1i16 as u16) as u32) << 16) | ((-1i16 as u16) as u32));
+                bar_write32(bar0, 0x002C, ((-30i16 as u16) as u32) << 16);
+                bar_write32(bar0, 0x0030, (-30i16 as u16) as u32);
+                bar_write32(bar0, 0x0034, 30u32);
+            }
+            let mut crc: u16 = 0;
+            for _ in 0..4 {
+                crc ^= (-1i16 as u16) ^ (-1i16 as u16) ^ 0 ^ (-30i16 as u16) ^ (-30i16 as u16) ^ 0 ^ 30u16;
+            }
+            bar_write32(bar0, 0x0020, ((crc as u32) << 16) | (1 << 3) | 1);
+            bar_write32(bar0, 0x0020, 0x2);
+            bar_write32(bar0, 0x0040, 10 | (1 << 10) | (2 << 12));
+            bar_write32(bar0, 0x004C, 1 | (1 << 6) | (255 << 8));
+            bar_write32(bar0, 0x0048, 770010);
+        }
+
+        let mut logger = match audit_out {
+            Some(p) => Some(ShadowAuditLogger::new(p, agfi_id, model_crc16)?),
+            None => None,
+        };
+
+        // Post CLI_NEW Bid on slot 0
+        let mut init_beat = DmaBeat512::zero();
+        let c_b0: u64 = 0x02u64 | (5001u64 << 16) | (1000u64 << 48);
+        let c_b1: u64 = 10u64;
+        init_beat.pack_slot(0, c_b0, c_b1, 0);
+        unsafe { bar_write_beat512(bar4, 0, &init_beat); }
+
+        let mut sweep_beat = DmaBeat512::zero();
+        let (s0, s1, s2) = pack_md_frame(0, 1000, 10, 1002, 10, 0, 5, 1001, 0);
+        sweep_beat.pack_slot(0, s0, s1, s2);
+        let (s3, s4, s5) = pack_md_frame(10, 1000, 10, 1002, 10, 0, 5, 1001, 0);
+        sweep_beat.pack_slot(1, s3, s4, s5);
+
+        let mut trig_beat = DmaBeat512::zero();
+        let (t0, t1, t2) = pack_md_frame(0, 1000, 10, 1002, 10, 0, 5, 990, 0);
+        trig_beat.pack_slot(0, t0, t1, t2);
+        let (t3, t4, t5) = pack_md_frame(10, 1000, 10, 1002, 10, 0, 5, 1015, 0);
+        trig_beat.pack_slot(1, t3, t4, t5);
+
+        let n_beats = (ticks + 1) / 2;
+        let mut lats = Vec::with_capacity(n_beats);
+        let mut c1_cnt = 0u64;
+        let mut c2_cnt = 0u64;
+        let t_start = Instant::now();
+
+        for b in 0..n_beats {
+            let src = if b % 100 == 0 { &trig_beat } else { &sweep_beat };
+            let tb = Instant::now();
+            unsafe { bar_write_beat512(bar4, 0, src); }
+            lats.push(tb.elapsed().as_nanos() as u64);
+            if b % 16 == 15 {
+                unsafe {
+                    let mut cnt = bar_read32(bar0, 0x1018);
+                    while cnt >= 2 {
+                        let lo0 = bar_read32(bar0, 0x1010) as u64;
+                        let hi0 = bar_read32(bar0, 0x1014) as u64;
+                        let lo1 = bar_read32(bar0, 0x1010) as u64;
+                        let hi1 = bar_read32(bar0, 0x1014) as u64;
+                        let ob0 = (hi0 << 32) | lo0;
+                        let ob1 = (hi1 << 32) | lo1;
+                        let op = (ob0 & 0xFF) as u8;
+                        if op == 0xC1 { c1_cnt += 1; }
+                        else if op == 0xC2 { c2_cnt += 1; }
+                        if op == 0xC1 || op == 0xC2 {
+                            if let Some(ref mut l) = logger {
+                                l.record_oe_frame(ob0, ob1)?;
+                            }
+                        }
+                        cnt = bar_read32(bar0, 0x1018);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_micros(50));
+        unsafe {
+            let mut cnt = bar_read32(bar0, 0x1018);
+            while cnt >= 2 {
+                let lo0 = bar_read32(bar0, 0x1010) as u64;
+                let hi0 = bar_read32(bar0, 0x1014) as u64;
+                let lo1 = bar_read32(bar0, 0x1010) as u64;
+                let hi1 = bar_read32(bar0, 0x1014) as u64;
+                let ob0 = (hi0 << 32) | lo0;
+                let ob1 = (hi1 << 32) | lo1;
+                let op = (ob0 & 0xFF) as u8;
+                if op == 0xC1 { c1_cnt += 1; }
+                else if op == 0xC2 { c2_cnt += 1; }
+                if op == 0xC1 || op == 0xC2 {
+                    if let Some(ref mut l) = logger {
+                        l.record_oe_frame(ob0, ob1)?;
+                    }
+                }
+                cnt = bar_read32(bar0, 0x1018);
+            }
+        }
+
+        let elapsed = t_start.elapsed().as_secs_f64();
+        let hw_rx = unsafe { bar_read32(bar4, 0x1008) };
+        let hw_oe = unsafe { bar_read32(bar4, 0x100C) };
+        unsafe { munmap(bar4, map_len); munmap(bar0, map_len); }
+
+        lats.sort_unstable();
+        let p50 = lats[lats.len() / 2];
+        let p99 = lats[(lats.len() * 99) / 100];
+        let mtps = ((n_beats * 2) as f64 / elapsed) / 1e6;
+        println!(
+            "F2_FEEDER_BAR4 PASS: ticks={} hw_rx={} hw_oe={} | {:.2} M ticks/sec | P50={} ns P99={} ns | 0xC1={} 0xC2={}",
+            n_beats * 2, hw_rx, hw_oe, mtps, p50, p99, c1_cnt, c2_cnt
+        );
+        if let Some(l) = logger {
+            l.finish((n_beats * 2) as u64, p50, p99, kms_key_id, s3_worm_uri, worm_mode, worm_retain_until)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod bar4_sysfs {
+    pub fn run_bar4(
+        _pci_dev: Option<&str>,
+        _ticks: usize,
+        _audit_out: Option<&str>,
+        _agfi_id: &str,
+        _model_crc16: &str,
+        _kms_key_id: Option<&str>,
+        _s3_worm_uri: Option<&str>,
+        _worm_mode: &str,
+        _worm_retain_until: Option<&str>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "--mode bar4 requires Linux sysfs PCIe (/sys/bus/pci/devices/*/resource4_wc) on AWS EC2 F2",
+        ))
+    }
 }
 
 fn main() {
@@ -486,6 +763,9 @@ fn main() {
     let mut model_crc16 = "0x0000".to_string();
     let mut kms_key_id: Option<String> = None;
     let mut s3_worm_uri: Option<String> = None;
+    let mut pci_dev: Option<String> = None;
+    let mut worm_mode = "GOVERNANCE".to_string();
+    let mut worm_retain_until: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -530,6 +810,18 @@ fn main() {
                 s3_worm_uri = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--pci-dev" if i + 1 < args.len() => {
+                pci_dev = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--worm-mode" if i + 1 < args.len() => {
+                worm_mode = args[i + 1].clone();
+                i += 2;
+            }
+            "--worm-retain-until" if i + 1 < args.len() => {
+                worm_retain_until = Some(args[i + 1].clone());
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -542,7 +834,25 @@ fn main() {
             &model_crc16,
             kms_key_id.as_deref(),
             s3_worm_uri.as_deref(),
+            &worm_mode,
+            worm_retain_until.as_deref(),
         ),
+        "bar4" => {
+            if let Err(e) = bar4_sysfs::run_bar4(
+                pci_dev.as_deref(),
+                ticks,
+                audit_out.as_deref(),
+                &agfi_id,
+                &model_crc16,
+                kms_key_id.as_deref(),
+                s3_worm_uri.as_deref(),
+                &worm_mode,
+                worm_retain_until.as_deref(),
+            ) {
+                eprintln!("BAR4 error: {}", e);
+                std::process::exit(1);
+            }
+        }
         "xdma" => {
             if let Err(e) = run_xdma(
                 &h2c,
@@ -553,6 +863,8 @@ fn main() {
                 &model_crc16,
                 kms_key_id.as_deref(),
                 s3_worm_uri.as_deref(),
+                &worm_mode,
+                worm_retain_until.as_deref(),
             ) {
                 eprintln!("XDMA error: {}", e);
                 std::process::exit(1);
@@ -569,7 +881,7 @@ fn main() {
             }
         }
         other => {
-            eprintln!("Unknown --mode {} (use benchmark, xdma, or verify-audit)", other);
+            eprintln!("Unknown --mode {} (use benchmark, bar4, xdma, or verify-audit)", other);
             std::process::exit(1);
         }
     }
