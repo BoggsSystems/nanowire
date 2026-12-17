@@ -5,9 +5,295 @@
 //! `/dev/xdma0_c2h_0`, and unpacks 4 x 128-bit OE cancel frames (0xC1 / 0xC2) per beat.
 
 use std::env;
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::process::Command;
 use std::time::Instant;
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{:08x}", word));
+    }
+    out
+}
+
+struct ShadowAuditLogger {
+    path: String,
+    writer: BufWriter<File>,
+    agfi_id: String,
+    model_crc16: String,
+    seq: u64,
+    c1_triggers: u64,
+    c2_triggers: u64,
+    prev_hash: String,
+}
+
+impl ShadowAuditLogger {
+    fn new(path: &str, agfi_id: &str, model_crc16: &str) -> std::io::Result<Self> {
+        let file = File::create(path)?;
+        Ok(Self {
+            path: path.to_string(),
+            writer: BufWriter::new(file),
+            agfi_id: agfi_id.to_string(),
+            model_crc16: model_crc16.to_string(),
+            seq: 0,
+            c1_triggers: 0,
+            c2_triggers: 0,
+            prev_hash: "0".repeat(64),
+        })
+    }
+
+    fn record_oe_frame(&mut self, ob0: u64, ob1: u64) -> std::io::Result<()> {
+        let opcode = (ob0 & 0xFF) as u8;
+        let symbol_id = if opcode == 0xC1 { ((ob0 >> 8) & 0x3FF) as u16 } else { 0 };
+        let group_id = if opcode == 0xC2 { ((ob0 >> 8) & 0x3F) as u16 } else { 0 };
+        let side_mask = if opcode == 0xC2 { ((ob0 >> 14) & 0x3) as u8 } else { 0 };
+        let hw_ts_ns = ob1;
+
+        if opcode == 0xC1 {
+            self.c1_triggers += 1;
+        } else if opcode == 0xC2 {
+            self.c2_triggers += 1;
+        }
+
+        let canonical = format!(
+            "{}|{}|{}|{}|0x{:02X}|{}|{}|{}|{}",
+            self.prev_hash, self.seq, self.agfi_id, self.model_crc16,
+            opcode, symbol_id, group_id, side_mask, hw_ts_ns
+        );
+        let record_hash = sha256_hex(canonical.as_bytes());
+        let line = format!(
+            "{{\"seq\":{},\"agfi_id\":\"{}\",\"model_crc16\":\"{}\",\"opcode\":\"0x{:02X}\",\"symbol_id\":{},\"group_id\":{},\"side_mask\":{},\"hw_ts_ns\":{},\"prev_hash\":\"{}\",\"record_hash\":\"{}\"}}\n",
+            self.seq, self.agfi_id, self.model_crc16, opcode, symbol_id, group_id, side_mask, hw_ts_ns, self.prev_hash, record_hash
+        );
+        self.writer.write_all(line.as_bytes())?;
+        self.prev_hash = record_hash;
+        self.seq += 1;
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        total_ticks: u64,
+        p50_ns: u64,
+        p99_ns: u64,
+        kms_key_id: Option<&str>,
+        s3_worm_uri: Option<&str>,
+    ) -> std::io::Result<()> {
+        self.writer.flush()?;
+        drop(self.writer);
+
+        let raw_records = fs::read(&self.path)?;
+        let records_sha256 = sha256_hex(&raw_records);
+        let manifest_path = format!("{}.manifest.json", self.path);
+        let manifest_json = format!(
+            "{{\n  \"agfi_id\": \"{}\",\n  \"model_crc16\": \"{}\",\n  \"total_ticks\": {},\n  \"total_triggers\": {},\n  \"c1_triggers\": {},\n  \"c2_triggers\": {},\n  \"p50_ns\": {},\n  \"p99_ns\": {},\n  \"chain_head_hash\": \"{}\",\n  \"records_file\": \"{}\",\n  \"records_sha256\": \"{}\"\n}}\n",
+            self.agfi_id, self.model_crc16, total_ticks, self.seq,
+            self.c1_triggers, self.c2_triggers, p50_ns, p99_ns,
+            self.prev_hash, self.path, records_sha256
+        );
+        fs::write(&manifest_path, manifest_json.as_bytes())?;
+        println!(
+            "SHADOW_AUDIT_WRITTEN: records={} head={} manifest={}",
+            self.seq, self.prev_hash, manifest_path
+        );
+
+        let mut sig_path_opt: Option<String> = None;
+        if let Some(key_id) = kms_key_id {
+            let sig_out = Command::new("aws")
+                .args([
+                    "kms", "sign",
+                    "--key-id", key_id,
+                    "--message-type", "RAW",
+                    "--signing-algorithm", "RSASSA_PSS_SHA_256",
+                    "--message", &format!("fileb://{}", manifest_path),
+                    "--query", "Signature",
+                    "--output", "text",
+                ])
+                .output()?;
+            if !sig_out.status.success() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("aws kms sign failed: {}", String::from_utf8_lossy(&sig_out.stderr)),
+                ));
+            }
+            let sig_path = format!("{}.sig.b64", manifest_path);
+            fs::write(&sig_path, &sig_out.stdout)?;
+            println!("KMS_SIGNATURE_WRITTEN: {}", sig_path);
+            sig_path_opt = Some(sig_path);
+        }
+
+        if let Some(s3_base) = s3_worm_uri {
+            let base = s3_base.trim_end_matches('/');
+            let mut files = vec![self.path.clone(), manifest_path.clone()];
+            if let Some(sp) = sig_path_opt {
+                files.push(sp);
+            }
+            for f in files {
+                let fname = std::path::Path::new(&f)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("audit.bin");
+                let dest = format!("{}/{}", base, fname);
+                let cp_out = Command::new("aws")
+                    .args([
+                        "s3", "cp", &f, &dest,
+                        "--object-lock-mode", "COMPLIANCE",
+                    ])
+                    .output()?;
+                if !cp_out.status.success() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        format!("aws s3 cp failed: {}", String::from_utf8_lossy(&cp_out.stderr)),
+                    ));
+                }
+                println!("S3_WORM_ARCHIVED: {}", dest);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn extract_json_str<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{}\":\"", key);
+    let start = line.find(&pat)? + pat.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn extract_json_u64(line: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{}\":", key);
+    let start = line.find(&pat)? + pat.len();
+    let rest = line[start..].trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse::<u64>().ok()
+}
+
+fn verify_audit(audit_in: &str) -> Result<(), String> {
+    let file = File::open(audit_in).map_err(|e| format!("open {}: {}", audit_in, e))?;
+    let reader = BufReader::new(file);
+    let mut expected_prev = "0".repeat(64);
+    let mut expected_seq = 0u64;
+
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| format!("read line {}: {}", idx, e))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let seq = extract_json_u64(&line, "seq").ok_or_else(|| format!("line {}: missing seq", idx))?;
+        let agfi_id = extract_json_str(&line, "agfi_id").ok_or_else(|| format!("line {}: missing agfi_id", idx))?;
+        let model_crc16 = extract_json_str(&line, "model_crc16").ok_or_else(|| format!("line {}: missing model_crc16", idx))?;
+        let opcode = extract_json_str(&line, "opcode").ok_or_else(|| format!("line {}: missing opcode", idx))?;
+        let symbol_id = extract_json_u64(&line, "symbol_id").ok_or_else(|| format!("line {}: missing symbol_id", idx))?;
+        let group_id = extract_json_u64(&line, "group_id").ok_or_else(|| format!("line {}: missing group_id", idx))?;
+        let side_mask = extract_json_u64(&line, "side_mask").ok_or_else(|| format!("line {}: missing side_mask", idx))?;
+        let hw_ts_ns = extract_json_u64(&line, "hw_ts_ns").ok_or_else(|| format!("line {}: missing hw_ts_ns", idx))?;
+        let prev_hash = extract_json_str(&line, "prev_hash").ok_or_else(|| format!("line {}: missing prev_hash", idx))?;
+        let record_hash = extract_json_str(&line, "record_hash").ok_or_else(|| format!("line {}: missing record_hash", idx))?;
+
+        if seq != expected_seq {
+            return Err(format!("line {}: seq mismatch (got {}, expected {})", idx, seq, expected_seq));
+        }
+        if prev_hash != expected_prev {
+            return Err(format!("line {}: prev_hash mismatch", idx));
+        }
+        let canonical = format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            prev_hash, seq, agfi_id, model_crc16, opcode, symbol_id, group_id, side_mask, hw_ts_ns
+        );
+        let computed = sha256_hex(canonical.as_bytes());
+        if computed != record_hash {
+            return Err(format!("line {}: record_hash tampered (computed {}, got {})", idx, computed, record_hash));
+        }
+        expected_prev = record_hash.to_string();
+        expected_seq += 1;
+    }
+
+    let raw = fs::read(audit_in).map_err(|e| format!("read {}: {}", audit_in, e))?;
+    let records_sha256 = sha256_hex(&raw);
+    let manifest_path = format!("{}.manifest.json", audit_in);
+    if let Ok(m_str) = fs::read_to_string(&manifest_path) {
+        let compact: String = m_str.chars().filter(|c| !c.is_whitespace()).collect();
+        let m_head = extract_json_str(&compact, "chain_head_hash")
+            .ok_or_else(|| "manifest missing chain_head_hash".to_string())?;
+        let m_sha = extract_json_str(&compact, "records_sha256")
+            .ok_or_else(|| "manifest missing records_sha256".to_string())?;
+        if m_head != expected_prev {
+            return Err(format!("manifest chain_head_hash mismatch ({} != {})", m_head, expected_prev));
+        }
+        if m_sha != records_sha256 {
+            return Err(format!("manifest records_sha256 mismatch ({} != {})", m_sha, records_sha256));
+        }
+    }
+
+    println!(
+        "AUDIT_CHAIN_VERIFIED: records={} head={} records_sha256={}",
+        expected_seq, expected_prev, records_sha256
+    );
+    Ok(())
+}
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -66,7 +352,18 @@ fn pack_md_frame(
     (b0, b1, b2)
 }
 
-fn run_benchmark(ticks: usize) {
+fn run_benchmark(
+    ticks: usize,
+    audit_out: Option<&str>,
+    agfi_id: &str,
+    model_crc16: &str,
+    kms_key_id: Option<&str>,
+    s3_worm_uri: Option<&str>,
+) {
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
     let n_beats = (ticks + 1) / 2;
     let mut ring = vec![DmaBeat512::zero(); n_beats];
     let mut latencies_ns = Vec::with_capacity(n_beats);
@@ -115,11 +412,34 @@ fn run_benchmark(ticks: usize) {
         p50,
         p99
     );
+
+    if let Some(out_path) = audit_out {
+        let mut logger = ShadowAuditLogger::new(out_path, agfi_id, model_crc16)
+            .expect("failed to create shadow audit log");
+        logger.record_oe_frame(f0.0, f0.1).expect("failed to write 0xC1 record");
+        logger.record_oe_frame(f1.0, f1.1).expect("failed to write 0xC2 record");
+        logger
+            .finish(ticks as u64, p50, p99, kms_key_id, s3_worm_uri)
+            .expect("failed to finalize shadow audit manifest");
+    }
 }
 
-fn run_xdma(h2c_path: &str, c2h_path: &str, count: usize) -> std::io::Result<()> {
+fn run_xdma(
+    h2c_path: &str,
+    c2h_path: &str,
+    count: usize,
+    audit_out: Option<&str>,
+    agfi_id: &str,
+    model_crc16: &str,
+    kms_key_id: Option<&str>,
+    s3_worm_uri: Option<&str>,
+) -> std::io::Result<()> {
     let mut h2c = OpenOptions::new().write(true).open(h2c_path)?;
     let mut c2h = OpenOptions::new().read(true).open(c2h_path)?;
+    let mut logger = match audit_out {
+        Some(p) => Some(ShadowAuditLogger::new(p, agfi_id, model_crc16)?),
+        None => None,
+    };
 
     // Read PCIS status beat at 0x1000
     c2h.seek(SeekFrom::Start(0x1000))?;
@@ -141,9 +461,15 @@ fn run_xdma(h2c_path: &str, c2h_path: &str, count: usize) -> std::io::Result<()>
             for s in 0..4 {
                 if let Some((ob0, ob1)) = rx.unpack_oe_slot(s) {
                     println!("OE Cancel: opcode=0x{:02X} ts={}", ob0 & 0xFF, ob1);
+                    if let Some(ref mut l) = logger {
+                        l.record_oe_frame(ob0, ob1)?;
+                    }
                 }
             }
         }
+    }
+    if let Some(l) = logger {
+        l.finish(count as u64, 0, 0, kms_key_id, s3_worm_uri)?;
     }
     Ok(())
 }
@@ -154,6 +480,12 @@ fn main() {
     let mut ticks: usize = 1_000_000;
     let mut h2c = "/dev/xdma0_h2c_0".to_string();
     let mut c2h = "/dev/xdma0_c2h_0".to_string();
+    let mut audit_out: Option<String> = None;
+    let mut audit_in: Option<String> = None;
+    let mut agfi_id = "agfi-unregistered".to_string();
+    let mut model_crc16 = "0x0000".to_string();
+    let mut kms_key_id: Option<String> = None;
+    let mut s3_worm_uri: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -174,20 +506,70 @@ fn main() {
                 c2h = args[i + 1].clone();
                 i += 2;
             }
+            "--audit-out" if i + 1 < args.len() => {
+                audit_out = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--audit-in" if i + 1 < args.len() => {
+                audit_in = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--agfi-id" if i + 1 < args.len() => {
+                agfi_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--model-crc16" if i + 1 < args.len() => {
+                model_crc16 = args[i + 1].clone();
+                i += 2;
+            }
+            "--kms-key-id" if i + 1 < args.len() => {
+                kms_key_id = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--s3-worm-uri" if i + 1 < args.len() => {
+                s3_worm_uri = Some(args[i + 1].clone());
+                i += 2;
+            }
             _ => i += 1,
         }
     }
 
     match mode.as_str() {
-        "benchmark" => run_benchmark(ticks),
+        "benchmark" => run_benchmark(
+            ticks,
+            audit_out.as_deref(),
+            &agfi_id,
+            &model_crc16,
+            kms_key_id.as_deref(),
+            s3_worm_uri.as_deref(),
+        ),
         "xdma" => {
-            if let Err(e) = run_xdma(&h2c, &c2h, ticks) {
+            if let Err(e) = run_xdma(
+                &h2c,
+                &c2h,
+                ticks,
+                audit_out.as_deref(),
+                &agfi_id,
+                &model_crc16,
+                kms_key_id.as_deref(),
+                s3_worm_uri.as_deref(),
+            ) {
                 eprintln!("XDMA error: {}", e);
                 std::process::exit(1);
             }
         }
+        "verify-audit" => {
+            let path = audit_in.as_deref().unwrap_or_else(|| {
+                eprintln!("--audit-in <path> is required for --mode verify-audit");
+                std::process::exit(1);
+            });
+            if let Err(e) = verify_audit(path) {
+                eprintln!("AUDIT_CHAIN_FAILED: {}", e);
+                std::process::exit(1);
+            }
+        }
         other => {
-            eprintln!("Unknown --mode {} (use benchmark or xdma)", other);
+            eprintln!("Unknown --mode {} (use benchmark, xdma, or verify-audit)", other);
             std::process::exit(1);
         }
     }
