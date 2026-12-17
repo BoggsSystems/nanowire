@@ -1,0 +1,145 @@
+// Combined AWS F2 Top Wrapper for Verilator Cycle-Exact PCIS + OCL Simulation
+module cl_nanowire_f2_top (
+    input  logic         clk_main_a0,
+    input  logic         rst_main_n,
+
+    // OCL 32-bit AXI4-Lite Slave
+    input  logic [31:0]  ocl_cl_awaddr,
+    input  logic         ocl_cl_awvalid,
+    output logic         cl_ocl_awready,
+    input  logic [31:0]  ocl_cl_wdata,
+    input  logic [3:0]   ocl_cl_wstrb,
+    input  logic         ocl_cl_wvalid,
+    output logic         cl_ocl_wready,
+    output logic [1:0]   cl_ocl_bresp,
+    output logic         cl_ocl_bvalid,
+    input  logic         ocl_cl_bready,
+    input  logic [31:0]  ocl_cl_araddr,
+    input  logic         ocl_cl_arvalid,
+    output logic         cl_ocl_arready,
+    output logic [31:0]  cl_ocl_rdata,
+    output logic [1:0]   cl_ocl_rresp,
+    output logic         cl_ocl_rvalid,
+    input  logic         ocl_cl_rready,
+
+    // PCIS 512-bit AXI4 DMA Slave
+    input  logic [15:0]  sh_cl_dma_pcis_awid,
+    input  logic [63:0]  sh_cl_dma_pcis_awaddr,
+    input  logic [7:0]   sh_cl_dma_pcis_awlen,
+    input  logic [2:0]   sh_cl_dma_pcis_awsize,
+    input  logic [1:0]   sh_cl_dma_pcis_awburst,
+    input  logic         sh_cl_dma_pcis_awvalid,
+    output logic         cl_sh_dma_pcis_awready,
+    input  logic [511:0] sh_cl_dma_pcis_wdata,
+    input  logic [63:0]  sh_cl_dma_pcis_wstrb,
+    input  logic         sh_cl_dma_pcis_wlast,
+    input  logic         sh_cl_dma_pcis_wvalid,
+    output logic         cl_sh_dma_pcis_wready,
+    output logic [15:0]  cl_sh_dma_pcis_bid,
+    output logic [1:0]   cl_sh_dma_pcis_bresp,
+    output logic         cl_sh_dma_pcis_bvalid,
+    input  logic         sh_cl_dma_pcis_bready,
+    input  logic [15:0]  sh_cl_dma_pcis_arid,
+    input  logic [63:0]  sh_cl_dma_pcis_araddr,
+    input  logic [7:0]   sh_cl_dma_pcis_arlen,
+    input  logic [2:0]   sh_cl_dma_pcis_arsize,
+    input  logic [1:0]   sh_cl_dma_pcis_arburst,
+    input  logic         sh_cl_dma_pcis_arvalid,
+    output logic         cl_sh_dma_pcis_arready,
+    output logic [15:0]  cl_sh_dma_pcis_rid,
+    output logic [511:0] cl_sh_dma_pcis_rdata,
+    output logic [1:0]   cl_sh_dma_pcis_rresp,
+    output logic         cl_sh_dma_pcis_rlast,
+    output logic         cl_sh_dma_pcis_rvalid,
+    input  logic         sh_cl_dma_pcis_rready,
+
+    output logic         tx_laser_en,
+    output logic         bypass_relay_en,
+    output logic         active_bank_out,
+    output logic [1:0]   effective_op_mode_out
+);
+
+    logic [63:0] dma_rx_tdata;
+    logic        dma_rx_tvalid;
+    logic        dma_rx_tready;
+    logic        dma_rx_tlast;
+
+    logic [63:0] oe_tdata;
+    logic        oe_tvalid;
+    logic        oe_tlast;
+
+    cl_nanowire_ocl_shim u_ocl_shim (
+        .clk_main_a0           (clk_main_a0),
+        .rst_main_n            (rst_main_n),
+        .s_axi_awaddr          (ocl_cl_awaddr),
+        .s_axi_awvalid         (ocl_cl_awvalid),
+        .s_axi_awready         (cl_ocl_awready),
+        .s_axi_wdata           (ocl_cl_wdata),
+        .s_axi_wstrb           (ocl_cl_wstrb),
+        .s_axi_wvalid          (ocl_cl_wvalid),
+        .s_axi_wready          (cl_ocl_wready),
+        .s_axi_bresp           (cl_ocl_bresp),
+        .s_axi_bvalid          (cl_ocl_bvalid),
+        .s_axi_bready          (ocl_cl_bready),
+        .s_axi_araddr          (ocl_cl_araddr),
+        .s_axi_arvalid         (ocl_cl_arvalid),
+        .s_axi_arready         (cl_ocl_arready),
+        .s_axi_rdata           (cl_ocl_rdata),
+        .s_axi_rresp           (cl_ocl_rresp),
+        .s_axi_rvalid          (cl_ocl_rvalid),
+        .s_axi_rready          (ocl_cl_rready),
+        .s_axis_dma_rx_tdata   (dma_rx_tdata),
+        .s_axis_dma_rx_tvalid  (dma_rx_tvalid),
+        .s_axis_dma_rx_tready  (dma_rx_tready),
+        .s_axis_dma_rx_tlast   (dma_rx_tlast),
+        .m_axis_oe_tdata       (oe_tdata),
+        .m_axis_oe_tvalid      (oe_tvalid),
+        .m_axis_oe_tlast       (oe_tlast),
+        .tx_laser_en           (tx_laser_en),
+        .bypass_relay_en       (bypass_relay_en),
+        .active_bank_out       (active_bank_out),
+        .effective_op_mode_out (effective_op_mode_out)
+    );
+
+    cl_nanowire_pcis_dma u_pcis_dma (
+        .clk_main_a0            (clk_main_a0),
+        .rst_main_n             (rst_main_n),
+        .sh_cl_dma_pcis_awid    (sh_cl_dma_pcis_awid),
+        .sh_cl_dma_pcis_awaddr  (sh_cl_dma_pcis_awaddr),
+        .sh_cl_dma_pcis_awlen   (sh_cl_dma_pcis_awlen),
+        .sh_cl_dma_pcis_awsize  (sh_cl_dma_pcis_awsize),
+        .sh_cl_dma_pcis_awburst (sh_cl_dma_pcis_awburst),
+        .sh_cl_dma_pcis_awvalid (sh_cl_dma_pcis_awvalid),
+        .cl_sh_dma_pcis_awready (cl_sh_dma_pcis_awready),
+        .sh_cl_dma_pcis_wdata   (sh_cl_dma_pcis_wdata),
+        .sh_cl_dma_pcis_wstrb   (sh_cl_dma_pcis_wstrb),
+        .sh_cl_dma_pcis_wlast   (sh_cl_dma_pcis_wlast),
+        .sh_cl_dma_pcis_wvalid  (sh_cl_dma_pcis_wvalid),
+        .cl_sh_dma_pcis_wready  (cl_sh_dma_pcis_wready),
+        .cl_sh_dma_pcis_bid     (cl_sh_dma_pcis_bid),
+        .cl_sh_dma_pcis_bresp   (cl_sh_dma_pcis_bresp),
+        .cl_sh_dma_pcis_bvalid  (cl_sh_dma_pcis_bvalid),
+        .sh_cl_dma_pcis_bready  (sh_cl_dma_pcis_bready),
+        .sh_cl_dma_pcis_arid    (sh_cl_dma_pcis_arid),
+        .sh_cl_dma_pcis_araddr  (sh_cl_dma_pcis_araddr),
+        .sh_cl_dma_pcis_arlen   (sh_cl_dma_pcis_arlen),
+        .sh_cl_dma_pcis_arsize  (sh_cl_dma_pcis_arsize),
+        .sh_cl_dma_pcis_arburst (sh_cl_dma_pcis_arburst),
+        .sh_cl_dma_pcis_arvalid (sh_cl_dma_pcis_arvalid),
+        .cl_sh_dma_pcis_arready (cl_sh_dma_pcis_arready),
+        .cl_sh_dma_pcis_rid     (cl_sh_dma_pcis_rid),
+        .cl_sh_dma_pcis_rdata   (cl_sh_dma_pcis_rdata),
+        .cl_sh_dma_pcis_rresp   (cl_sh_dma_pcis_rresp),
+        .cl_sh_dma_pcis_rlast   (cl_sh_dma_pcis_rlast),
+        .cl_sh_dma_pcis_rvalid  (cl_sh_dma_pcis_rvalid),
+        .sh_cl_dma_pcis_rready  (sh_cl_dma_pcis_rready),
+        .m_axis_dma_rx_tdata    (dma_rx_tdata),
+        .m_axis_dma_rx_tvalid   (dma_rx_tvalid),
+        .m_axis_dma_rx_tready   (dma_rx_tready),
+        .m_axis_dma_rx_tlast    (dma_rx_tlast),
+        .s_axis_oe_tdata        (oe_tdata),
+        .s_axis_oe_tvalid       (oe_tvalid),
+        .s_axis_oe_tlast        (oe_tlast)
+    );
+
+endmodule

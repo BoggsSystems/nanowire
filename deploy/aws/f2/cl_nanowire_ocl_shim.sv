@@ -27,6 +27,16 @@ module cl_nanowire_ocl_shim (
     output logic        s_axi_rvalid,
     input  logic        s_axi_rready,
 
+    // High-Throughput 512-bit PCIS DMA Ingress & OE Monitor Tap
+    input  logic [63:0] s_axis_dma_rx_tdata,
+    input  logic        s_axis_dma_rx_tvalid,
+    output logic        s_axis_dma_rx_tready,
+    input  logic        s_axis_dma_rx_tlast,
+
+    output logic [63:0] m_axis_oe_tdata,
+    output logic        m_axis_oe_tvalid,
+    output logic        m_axis_oe_tlast,
+
     // Physical Hardware Safety & Status LEDs
     output logic        tx_laser_en,
     output logic        bypass_relay_en,
@@ -87,6 +97,15 @@ module cl_nanowire_ocl_shim (
     wire is_shim_aw_w = (s_axi_awaddr[15:12] != 4'h0);
     wire is_shim_ar_w = (s_axi_araddr[15:12] != 4'h0);
 
+    wire [63:0] app_rx_tdata_w  = s_axis_dma_rx_tvalid ? s_axis_dma_rx_tdata : rx_tdata;
+    wire        app_rx_tvalid_w = s_axis_dma_rx_tvalid || rx_tvalid;
+    wire        app_rx_tlast_w  = s_axis_dma_rx_tvalid ? s_axis_dma_rx_tlast : rx_tlast;
+    assign s_axis_dma_rx_tready = rx_tready;
+
+    assign m_axis_oe_tdata  = oe_tdata;
+    assign m_axis_oe_tvalid = oe_tvalid;
+    assign m_axis_oe_tlast  = oe_tlast;
+
     // -------------------------------------------------------------------------
     // Nanowire 1,024-Symbol Appliance Instance (Single-Clock @ clk_main_a0)
     // -------------------------------------------------------------------------
@@ -115,10 +134,10 @@ module cl_nanowire_ocl_shim (
         .s_axi_rvalid          (app_rvalid),
         .s_axi_rready          (app_rready),
 
-        .s_axis_rx_tdata       (rx_tdata),
-        .s_axis_rx_tvalid      (rx_tvalid),
+        .s_axis_rx_tdata       (app_rx_tdata_w),
+        .s_axis_rx_tvalid      (app_rx_tvalid_w),
         .s_axis_rx_tready      (rx_tready),
-        .s_axis_rx_tlast       (rx_tlast),
+        .s_axis_rx_tlast       (app_rx_tlast_w),
 
         .m_axis_oe_tdata       (oe_tdata),
         .m_axis_oe_tvalid      (oe_tvalid),

@@ -117,6 +117,7 @@ scp "${SSH_OPTS[@]}" \
     "${REPO_DIR}/rtl/nanowire_bram_core.sv" \
     "${REPO_DIR}/rtl/nanowire_appliance_top.sv" \
     "${SCRIPT_DIR}/cl_nanowire_ocl_shim.sv" \
+    "${SCRIPT_DIR}/cl_nanowire_pcis_dma.sv" \
     "${SSH_USER}@${PUBLIC_IP}:~/nanowire_rtl/"
 
 echo "=== 6. Building AWS F2 DCP (cl_nanowire @ 125 MHz A0 recipe) ==="
@@ -160,6 +161,60 @@ cl_dir = Path(os.environ["CL_DIR"])
 cl_sv = cl_dir / "design/cl_nanowire.sv"
 txt = cl_sv.read_text()
 
+# Replace default PCIS & OCL tie-off blocks with 512-bit PCIS DMA + OCL Shim
+pcis_pattern = re.compile(r"//={10,}\n// PCIS\n//={10,}.*?(?=//={10,}\n// OCL)", re.S)
+pcis_inst = """//=============================================================================
+// PCIS -> 512-bit AXI4 PCIe DMA Ring Bridge
+//=============================================================================
+  logic [63:0] nw_dma_rx_tdata, nw_oe_tdata;
+  logic        nw_dma_rx_tvalid, nw_dma_rx_tready, nw_dma_rx_tlast;
+  logic        nw_oe_tvalid, nw_oe_tlast;
+
+  cl_nanowire_pcis_dma u_cl_nanowire_pcis_dma (
+    .clk_main_a0            (clk_main_a0),
+    .rst_main_n             (rst_main_n),
+    .sh_cl_dma_pcis_awid    (sh_cl_dma_pcis_awid),
+    .sh_cl_dma_pcis_awaddr  (sh_cl_dma_pcis_awaddr),
+    .sh_cl_dma_pcis_awlen   (sh_cl_dma_pcis_awlen),
+    .sh_cl_dma_pcis_awsize  (sh_cl_dma_pcis_awsize),
+    .sh_cl_dma_pcis_awburst (sh_cl_dma_pcis_awburst),
+    .sh_cl_dma_pcis_awvalid (sh_cl_dma_pcis_awvalid),
+    .cl_sh_dma_pcis_awready (cl_sh_dma_pcis_awready),
+    .sh_cl_dma_pcis_wdata   (sh_cl_dma_pcis_wdata),
+    .sh_cl_dma_pcis_wstrb   (sh_cl_dma_pcis_wstrb),
+    .sh_cl_dma_pcis_wlast   (sh_cl_dma_pcis_wlast),
+    .sh_cl_dma_pcis_wvalid  (sh_cl_dma_pcis_wvalid),
+    .cl_sh_dma_pcis_wready  (cl_sh_dma_pcis_wready),
+    .cl_sh_dma_pcis_bid     (cl_sh_dma_pcis_bid),
+    .cl_sh_dma_pcis_bresp   (cl_sh_dma_pcis_bresp),
+    .cl_sh_dma_pcis_bvalid  (cl_sh_dma_pcis_bvalid),
+    .sh_cl_dma_pcis_bready  (sh_cl_dma_pcis_bready),
+    .sh_cl_dma_pcis_arid    (sh_cl_dma_pcis_arid),
+    .sh_cl_dma_pcis_araddr  (sh_cl_dma_pcis_araddr),
+    .sh_cl_dma_pcis_arlen   (sh_cl_dma_pcis_arlen),
+    .sh_cl_dma_pcis_arsize  (sh_cl_dma_pcis_arsize),
+    .sh_cl_dma_pcis_arburst (sh_cl_dma_pcis_arburst),
+    .sh_cl_dma_pcis_arvalid (sh_cl_dma_pcis_arvalid),
+    .cl_sh_dma_pcis_arready (cl_sh_dma_pcis_arready),
+    .cl_sh_dma_pcis_rid     (cl_sh_dma_pcis_rid),
+    .cl_sh_dma_pcis_rdata   (cl_sh_dma_pcis_rdata),
+    .cl_sh_dma_pcis_rresp   (cl_sh_dma_pcis_rresp),
+    .cl_sh_dma_pcis_rlast   (cl_sh_dma_pcis_rlast),
+    .cl_sh_dma_pcis_rvalid  (cl_sh_dma_pcis_rvalid),
+    .sh_cl_dma_pcis_rready  (sh_cl_dma_pcis_rready),
+    .m_axis_dma_rx_tdata    (nw_dma_rx_tdata),
+    .m_axis_dma_rx_tvalid   (nw_dma_rx_tvalid),
+    .m_axis_dma_rx_tready   (nw_dma_rx_tready),
+    .m_axis_dma_rx_tlast    (nw_dma_rx_tlast),
+    .s_axis_oe_tdata        (nw_oe_tdata),
+    .s_axis_oe_tvalid       (nw_oe_tvalid),
+    .s_axis_oe_tlast        (nw_oe_tlast)
+  );
+
+"""
+txt, np = pcis_pattern.subn(pcis_inst, txt, count=1)
+assert np == 1, "Failed to patch PCIS block in cl_nanowire.sv"
+
 # Replace default OCL tie-off block with Nanowire OCL Shim instantiation
 pattern = re.compile(r"//={10,}\n// OCL\n//={10,}.*?(?=//={10,}\n// SDA)", re.S)
 shim_inst = """//=============================================================================
@@ -188,6 +243,13 @@ shim_inst = """//===============================================================
     .s_axi_rresp           (cl_ocl_rresp),
     .s_axi_rvalid          (cl_ocl_rvalid),
     .s_axi_rready          (ocl_cl_rready),
+    .s_axis_dma_rx_tdata   (nw_dma_rx_tdata),
+    .s_axis_dma_rx_tvalid  (nw_dma_rx_tvalid),
+    .s_axis_dma_rx_tready  (nw_dma_rx_tready),
+    .s_axis_dma_rx_tlast   (nw_dma_rx_tlast),
+    .m_axis_oe_tdata       (nw_oe_tdata),
+    .m_axis_oe_tvalid      (nw_oe_tvalid),
+    .m_axis_oe_tlast       (nw_oe_tlast),
     .tx_laser_en           (nw_tx_laser_en),
     .bypass_relay_en       (nw_bypass_relay_en),
     .active_bank_out       (nw_active_bank_out),
