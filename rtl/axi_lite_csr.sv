@@ -73,6 +73,37 @@ module axi_lite_csr
     output logic [1:0]         cfg_mass_cxl_mask,
     output logic [7:0]         cfg_mass_cxl_min_delta,
 
+    // Master Feature Gate & Sentinel Pre-Trade Risk Firewall (clk domain)
+    output logic [31:0]        cfg_feature_mask,
+    output logic               cfg_acct_we,
+    output logic [9:0]         cfg_acct_id,
+    output logic               cfg_acct_enabled,
+    output logic               cfg_acct_kill,
+    output logic [15:0]        cfg_acct_max_qty,
+    output logic [15:0]        cfg_acct_max_collar,
+    output logic [15:0]        cfg_acct_max_rate,
+    output logic [31:0]        cfg_acct_max_notional,
+
+    // Quoter Options Engine Provisioning (clk domain)
+    output logic               cfg_q_we,
+    output logic [9:0]         cfg_q_slot,
+    output logic               cfg_q_enabled,
+    output logic               cfg_q_is_put,
+    output logic signed [15:0] cfg_q_delta_q8,
+    output logic signed [15:0] cfg_q_gamma_q8,
+    output logic signed [15:0] cfg_q_ref_spot,
+    output logic signed [15:0] cfg_q_ref_theo,
+    output logic [15:0]        cfg_q_half_spread,
+    output logic [15:0]        cfg_q_qty,
+
+    // Hedger Auto-Delta Engine Provisioning (clk domain)
+    output logic               cfg_h_we,
+    output logic [5:0]         cfg_h_group,
+    output logic               cfg_h_enabled,
+    output logic [9:0]         cfg_h_sym,
+    output logic [15:0]        cfg_h_thresh_q8,
+    output logic [15:0]        cfg_h_max_qty,
+
     // Live Hardware Status & Telemetry Inputs (clk domain)
     input  logic               st_tx_laser_en,
     input  logic               st_bypass_relay_en,
@@ -86,6 +117,9 @@ module axi_lite_csr
     input  logic [31:0]        cnt_shadow_cancels,
     input  logic [31:0]        cnt_races_absorbed,
     input  logic [31:0]        cnt_mass_cancels,
+    input  logic [31:0]        cnt_sentinel_vetos,
+    input  logic [31:0]        cnt_quotes_emitted,
+    input  logic [31:0]        cnt_hedges_emitted,
     input  logic [63:0]        last_ptp_ts_ns
 );
 
@@ -139,6 +173,26 @@ module axi_lite_csr
     logic [1:0]  r_mass_cxl_mask;
     logic [7:0]  r_mass_cxl_min_delta;
 
+    logic [31:0] r_feature_mask;
+    logic        tog_acct_we;
+    logic [9:0]  r_acct_id;
+    logic        r_acct_enabled, r_acct_kill;
+    logic [15:0] r_acct_max_qty, r_acct_max_collar, r_acct_max_rate;
+    logic [31:0] r_acct_max_notional;
+
+    logic               tog_q_we;
+    logic [9:0]         r_q_slot;
+    logic               r_q_enabled, r_q_is_put;
+    logic signed [15:0] r_q_delta_q8, r_q_gamma_q8;
+    logic signed [15:0] r_q_ref_spot, r_q_ref_theo;
+    logic [15:0]        r_q_half_spread, r_q_qty;
+
+    logic        tog_h_we;
+    logic [5:0]  r_h_group;
+    logic        r_h_enabled;
+    logic [9:0]  r_h_sym;
+    logic [15:0] r_h_thresh_q8, r_h_max_qty;
+
     // 2-FF Readback Sync (clk -> s_axi_aclk)
     logic [7:0]  st_vec_m1, st_vec_m2;
     logic [31:0] cnt_ticks_m1, cnt_ticks_m2;
@@ -146,6 +200,9 @@ module axi_lite_csr
     logic [31:0] cnt_sh_cxl_m1, cnt_sh_cxl_m2;
     logic [31:0] cnt_races_m1, cnt_races_m2;
     logic [31:0] cnt_mass_m1, cnt_mass_m2;
+    logic [31:0] cnt_vetos_m1, cnt_vetos_m2;
+    logic [31:0] cnt_quotes_m1, cnt_quotes_m2;
+    logic [31:0] cnt_hedges_m1, cnt_hedges_m2;
     logic [63:0] ptp_ts_m1, ptp_ts_m2;
 
     always_ff @(posedge s_axi_aclk) begin
@@ -156,6 +213,9 @@ module axi_lite_csr
             cnt_sh_cxl_m1 <= 32'd0; cnt_sh_cxl_m2 <= 32'd0;
             cnt_races_m1  <= 32'd0; cnt_races_m2  <= 32'd0;
             cnt_mass_m1   <= 32'd0; cnt_mass_m2   <= 32'd0;
+            cnt_vetos_m1  <= 32'd0; cnt_vetos_m2  <= 32'd0;
+            cnt_quotes_m1 <= 32'd0; cnt_quotes_m2 <= 32'd0;
+            cnt_hedges_m1 <= 32'd0; cnt_hedges_m2 <= 32'd0;
             ptp_ts_m1     <= 64'd0; ptp_ts_m2     <= 64'd0;
         end else begin
             st_vec_m1     <= {st_effective_op_mode, st_swap_rejected, st_watchdog_expired,
@@ -166,6 +226,9 @@ module axi_lite_csr
             cnt_sh_cxl_m1 <= cnt_shadow_cancels; cnt_sh_cxl_m2 <= cnt_sh_cxl_m1;
             cnt_races_m1  <= cnt_races_absorbed; cnt_races_m2  <= cnt_races_m1;
             cnt_mass_m1   <= cnt_mass_cancels;   cnt_mass_m2   <= cnt_mass_m1;
+            cnt_vetos_m1  <= cnt_sentinel_vetos; cnt_vetos_m2  <= cnt_vetos_m1;
+            cnt_quotes_m1 <= cnt_quotes_emitted; cnt_quotes_m2 <= cnt_quotes_m1;
+            cnt_hedges_m1 <= cnt_hedges_emitted; cnt_hedges_m2 <= cnt_hedges_m1;
             ptp_ts_m1     <= last_ptp_ts_ns;     ptp_ts_m2     <= ptp_ts_m1;
         end
     end
@@ -241,6 +304,31 @@ module axi_lite_csr
             r_mass_cxl_group    <= 6'd0;
             r_mass_cxl_mask     <= 2'd0;
             r_mass_cxl_min_delta <= 8'd0;
+            r_feature_mask      <= 32'h0000_0001; // SHIELD_EN=1, SENTINEL_EN=0, QUOTER_EN=0
+            tog_acct_we         <= 1'b0;
+            r_acct_id           <= 10'd0;
+            r_acct_enabled      <= 1'b0;
+            r_acct_kill         <= 1'b0;
+            r_acct_max_qty      <= 16'd0;
+            r_acct_max_collar   <= 16'd0;
+            r_acct_max_rate     <= 16'd0;
+            r_acct_max_notional <= 32'd0;
+            tog_q_we            <= 1'b0;
+            r_q_slot            <= 10'd0;
+            r_q_enabled         <= 1'b0;
+            r_q_is_put          <= 1'b0;
+            r_q_delta_q8        <= 16'sd0;
+            r_q_gamma_q8        <= 16'sd0;
+            r_q_ref_spot        <= 16'sd0;
+            r_q_ref_theo        <= 16'sd0;
+            r_q_half_spread     <= 16'd0;
+            r_q_qty             <= 16'd0;
+            tog_h_we            <= 1'b0;
+            r_h_group           <= 6'd0;
+            r_h_enabled         <= 1'b0;
+            r_h_sym             <= 10'd0;
+            r_h_thresh_q8       <= 16'd0;
+            r_h_max_qty         <= 16'd0;
         end else begin
             // Write channel latching
             if (s_axi_awvalid && s_axi_awready && !wr_fire_w) begin
@@ -336,6 +424,49 @@ module axi_lite_csr
                         r_mass_cxl_min_delta <= wr_data_w[15:8];
                         tog_mass_cxl         <= ~tog_mass_cxl;
                     end
+                    10'h015: r_feature_mask <= wr_data_w; // 0x0054 REG_FEATURE_MASK
+                    10'h016: begin // 0x0058 REG_ACCT_CFG0
+                        r_acct_id      <= wr_data_w[9:0];
+                        r_acct_enabled <= wr_data_w[10];
+                        r_acct_kill    <= wr_data_w[11];
+                        r_acct_max_qty <= wr_data_w[27:12];
+                    end
+                    10'h017: begin // 0x005C REG_ACCT_CFG1
+                        r_acct_max_collar <= wr_data_w[15:0];
+                        r_acct_max_rate   <= wr_data_w[31:16];
+                    end
+                    10'h018: begin // 0x0060 REG_ACCT_MAX_NOTIONAL_WE
+                        r_acct_max_notional <= wr_data_w;
+                        tog_acct_we         <= ~tog_acct_we;
+                    end
+                    10'h019: begin // 0x0064 REG_QUOTER_CFG0
+                        r_q_slot    <= wr_data_w[9:0];
+                        r_q_enabled <= wr_data_w[10];
+                        r_q_is_put  <= wr_data_w[11];
+                    end
+                    10'h01A: begin // 0x0068 REG_QUOTER_GREEKS
+                        r_q_delta_q8 <= signed'(wr_data_w[15:0]);
+                        r_q_gamma_q8 <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h01B: begin // 0x006C REG_QUOTER_REF
+                        r_q_ref_spot <= signed'(wr_data_w[15:0]);
+                        r_q_ref_theo <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h01C: begin // 0x0070 REG_QUOTER_SPREAD_WE
+                        r_q_half_spread <= wr_data_w[15:0];
+                        r_q_qty         <= wr_data_w[31:16];
+                        tog_q_we        <= ~tog_q_we;
+                    end
+                    10'h01D: begin // 0x0074 REG_HEDGER_CFG0
+                        r_h_group   <= wr_data_w[5:0];
+                        r_h_enabled <= wr_data_w[6];
+                        r_h_sym     <= wr_data_w[16:7];
+                    end
+                    10'h01E: begin // 0x0078 REG_HEDGER_CFG1_WE
+                        r_h_thresh_q8 <= wr_data_w[15:0];
+                        r_h_max_qty   <= wr_data_w[31:16];
+                        tog_h_we      <= ~tog_h_we;
+                    end
                     default: ;
                 endcase
             end
@@ -358,6 +489,16 @@ module axi_lite_csr
                     10'h011: s_axi_rdata <= {16'd0, r_sym_max_pos};
                     10'h012: s_axi_rdata <= r_sym_sec_id;
                     10'h013: s_axi_rdata <= {16'd0, r_sym_opt_delta, r_sym_opt_role, r_sym_group_id};
+                    10'h015: s_axi_rdata <= r_feature_mask; // 0x0054
+                    10'h016: s_axi_rdata <= {4'd0, r_acct_max_qty, r_acct_kill, r_acct_enabled, r_acct_id}; // 0x0058
+                    10'h017: s_axi_rdata <= {r_acct_max_rate, r_acct_max_collar}; // 0x005C
+                    10'h018: s_axi_rdata <= r_acct_max_notional; // 0x0060
+                    10'h019: s_axi_rdata <= {20'd0, r_q_is_put, r_q_enabled, r_q_slot}; // 0x0064
+                    10'h01A: s_axi_rdata <= {unsigned'(r_q_gamma_q8), unsigned'(r_q_delta_q8)}; // 0x0068
+                    10'h01B: s_axi_rdata <= {unsigned'(r_q_ref_theo), unsigned'(r_q_ref_spot)}; // 0x006C
+                    10'h01C: s_axi_rdata <= {r_q_qty, r_q_half_spread}; // 0x0070
+                    10'h01D: s_axi_rdata <= {15'd0, r_h_sym, r_h_enabled, r_h_group}; // 0x0074
+                    10'h01E: s_axi_rdata <= {r_h_max_qty, r_h_thresh_q8}; // 0x0078
                     10'h040: s_axi_rdata <= cnt_ticks_m2;  // 0x0100
                     10'h041: s_axi_rdata <= cnt_hw_cxl_m2; // 0x0104
                     10'h042: s_axi_rdata <= cnt_sh_cxl_m2; // 0x0108
@@ -365,6 +506,9 @@ module axi_lite_csr
                     10'h044: s_axi_rdata <= ptp_ts_m2[31:0];  // 0x0110
                     10'h045: s_axi_rdata <= ptp_ts_m2[63:32]; // 0x0114
                     10'h046: s_axi_rdata <= cnt_mass_m2;   // 0x0118
+                    10'h047: s_axi_rdata <= cnt_vetos_m2;  // 0x011C
+                    10'h048: s_axi_rdata <= cnt_quotes_m2; // 0x0120
+                    10'h049: s_axi_rdata <= cnt_hedges_m2; // 0x0124
                     default: s_axi_rdata <= 32'h0;
                 endcase
             end
@@ -414,6 +558,28 @@ module axi_lite_csr
     logic [1:0]         mcxl_msk_s1, mcxl_msk_s2;
     logic [7:0]         mcxl_md_s1, mcxl_md_s2;
 
+    logic [31:0]        fmask_s1, fmask_s2;
+    logic               acct_we_s1, acct_we_s2, acct_we_s3;
+    logic [9:0]         acct_id_s1, acct_id_s2;
+    logic               acct_en_s1, acct_en_s2, acct_kill_s1, acct_kill_s2;
+    logic [15:0]        acct_mqty_s1, acct_mqty_s2;
+    logic [15:0]        acct_mcol_s1, acct_mcol_s2;
+    logic [15:0]        acct_mrat_s1, acct_mrat_s2;
+    logic [31:0]        acct_mnot_s1, acct_mnot_s2;
+
+    logic               q_we_s1, q_we_s2, q_we_s3;
+    logic [9:0]         q_slot_s1, q_slot_s2;
+    logic               q_en_s1, q_en_s2, q_put_s1, q_put_s2;
+    logic signed [15:0] q_delta_s1, q_delta_s2, q_gamma_s1, q_gamma_s2;
+    logic signed [15:0] q_rspot_s1, q_rspot_s2, q_rtheo_s1, q_rtheo_s2;
+    logic [15:0]        q_hs_s1, q_hs_s2, q_qty_s1, q_qty_s2;
+
+    logic        h_we_s1, h_we_s2, h_we_s3;
+    logic [5:0]  h_grp_s1, h_grp_s2;
+    logic        h_en_s1, h_en_s2;
+    logic [9:0]  h_sym_s1, h_sym_s2;
+    logic [15:0] h_thr_s1, h_thr_s2, h_mqty_s1, h_mqty_s2;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             op_mode_s1   <= 2'd0; op_mode_s2   <= 2'd0;
@@ -457,6 +623,31 @@ module axi_lite_csr
             mcxl_grp_s1  <= 6'd0;  mcxl_grp_s2 <= 6'd0;
             mcxl_msk_s1  <= 2'd0;  mcxl_msk_s2 <= 2'd0;
             mcxl_md_s1   <= 8'd0;  mcxl_md_s2  <= 8'd0;
+            fmask_s1     <= 32'h0000_0001; fmask_s2 <= 32'h0000_0001;
+            acct_we_s1   <= 1'b0; acct_we_s2   <= 1'b0; acct_we_s3 <= 1'b0;
+            acct_id_s1   <= 10'd0; acct_id_s2  <= 10'd0;
+            acct_en_s1   <= 1'b0; acct_en_s2   <= 1'b0;
+            acct_kill_s1 <= 1'b0; acct_kill_s2 <= 1'b0;
+            acct_mqty_s1 <= 16'd0; acct_mqty_s2 <= 16'd0;
+            acct_mcol_s1 <= 16'd0; acct_mcol_s2 <= 16'd0;
+            acct_mrat_s1 <= 16'd0; acct_mrat_s2 <= 16'd0;
+            acct_mnot_s1 <= 32'd0; acct_mnot_s2 <= 32'd0;
+            q_we_s1      <= 1'b0;  q_we_s2 <= 1'b0; q_we_s3 <= 1'b0;
+            q_slot_s1    <= 10'd0; q_slot_s2 <= 10'd0;
+            q_en_s1      <= 1'b0;  q_en_s2   <= 1'b0;
+            q_put_s1     <= 1'b0;  q_put_s2  <= 1'b0;
+            q_delta_s1   <= 16'sd0; q_delta_s2 <= 16'sd0;
+            q_gamma_s1   <= 16'sd0; q_gamma_s2 <= 16'sd0;
+            q_rspot_s1   <= 16'sd0; q_rspot_s2 <= 16'sd0;
+            q_rtheo_s1   <= 16'sd0; q_rtheo_s2 <= 16'sd0;
+            q_hs_s1      <= 16'd0;  q_hs_s2    <= 16'd0;
+            q_qty_s1     <= 16'd0;  q_qty_s2   <= 16'd0;
+            h_we_s1      <= 1'b0;   h_we_s2 <= 1'b0; h_we_s3 <= 1'b0;
+            h_grp_s1     <= 6'd0;   h_grp_s2   <= 6'd0;
+            h_en_s1      <= 1'b0;   h_en_s2    <= 1'b0;
+            h_sym_s1     <= 10'd0;  h_sym_s2   <= 10'd0;
+            h_thr_s1     <= 16'd0;  h_thr_s2   <= 16'd0;
+            h_mqty_s1    <= 16'd0;  h_mqty_s2  <= 16'd0;
         end else begin
             op_mode_s1   <= r_op_mode;           op_mode_s2   <= op_mode_s1;
             kill_s1      <= r_kill_switch;       kill_s2      <= kill_s1;
@@ -505,6 +696,31 @@ module axi_lite_csr
             mcxl_grp_s1  <= r_mass_cxl_group; mcxl_grp_s2 <= mcxl_grp_s1;
             mcxl_msk_s1  <= r_mass_cxl_mask;  mcxl_msk_s2 <= mcxl_msk_s1;
             mcxl_md_s1   <= r_mass_cxl_min_delta; mcxl_md_s2 <= mcxl_md_s1;
+            fmask_s1     <= r_feature_mask;      fmask_s2     <= fmask_s1;
+            acct_we_s1   <= tog_acct_we;         acct_we_s2   <= acct_we_s1; acct_we_s3 <= acct_we_s2;
+            acct_id_s1   <= r_acct_id;           acct_id_s2   <= acct_id_s1;
+            acct_en_s1   <= r_acct_enabled;      acct_en_s2   <= acct_en_s1;
+            acct_kill_s1 <= r_acct_kill;         acct_kill_s2 <= acct_kill_s1;
+            acct_mqty_s1 <= r_acct_max_qty;      acct_mqty_s2 <= acct_mqty_s1;
+            acct_mcol_s1 <= r_acct_max_collar;   acct_mcol_s2 <= acct_mcol_s1;
+            acct_mrat_s1 <= r_acct_max_rate;     acct_mrat_s2 <= acct_mrat_s1;
+            acct_mnot_s1 <= r_acct_max_notional; acct_mnot_s2 <= acct_mnot_s1;
+            q_we_s1      <= tog_q_we;        q_we_s2    <= q_we_s1; q_we_s3 <= q_we_s2;
+            q_slot_s1    <= r_q_slot;        q_slot_s2  <= q_slot_s1;
+            q_en_s1      <= r_q_enabled;     q_en_s2    <= q_en_s1;
+            q_put_s1     <= r_q_is_put;      q_put_s2   <= q_put_s1;
+            q_delta_s1   <= r_q_delta_q8;    q_delta_s2 <= q_delta_s1;
+            q_gamma_s1   <= r_q_gamma_q8;    q_gamma_s2 <= q_gamma_s1;
+            q_rspot_s1   <= r_q_ref_spot;    q_rspot_s2 <= q_rspot_s1;
+            q_rtheo_s1   <= r_q_ref_theo;    q_rtheo_s2 <= q_rtheo_s1;
+            q_hs_s1      <= r_q_half_spread; q_hs_s2    <= q_hs_s1;
+            q_qty_s1     <= r_q_qty;         q_qty_s2   <= q_qty_s1;
+            h_we_s1      <= tog_h_we;        h_we_s2    <= h_we_s1; h_we_s3 <= h_we_s2;
+            h_grp_s1     <= r_h_group;       h_grp_s2   <= h_grp_s1;
+            h_en_s1      <= r_h_enabled;     h_en_s2    <= h_en_s1;
+            h_sym_s1     <= r_h_sym;         h_sym_s2   <= h_sym_s1;
+            h_thr_s1     <= r_h_thresh_q8;   h_thr_s2   <= h_thr_s1;
+            h_mqty_s1    <= r_h_max_qty;     h_mqty_s2  <= h_mqty_s1;
         end
     end
 
@@ -557,5 +773,30 @@ module axi_lite_csr
     assign cfg_mass_cxl_group  = mcxl_grp_s2;
     assign cfg_mass_cxl_mask   = mcxl_msk_s2;
     assign cfg_mass_cxl_min_delta = mcxl_md_s2;
+    assign cfg_feature_mask      = fmask_s2;
+    assign cfg_acct_we           = (acct_we_s2 ^ acct_we_s3);
+    assign cfg_acct_id           = acct_id_s2;
+    assign cfg_acct_enabled      = acct_en_s2;
+    assign cfg_acct_kill         = acct_kill_s2;
+    assign cfg_acct_max_qty      = acct_mqty_s2;
+    assign cfg_acct_max_collar   = acct_mcol_s2;
+    assign cfg_acct_max_rate     = acct_mrat_s2;
+    assign cfg_acct_max_notional = acct_mnot_s2;
+    assign cfg_q_we              = (q_we_s2 ^ q_we_s3);
+    assign cfg_q_slot            = q_slot_s2;
+    assign cfg_q_enabled         = q_en_s2;
+    assign cfg_q_is_put          = q_put_s2;
+    assign cfg_q_delta_q8        = q_delta_s2;
+    assign cfg_q_gamma_q8        = q_gamma_s2;
+    assign cfg_q_ref_spot        = q_rspot_s2;
+    assign cfg_q_ref_theo        = q_rtheo_s2;
+    assign cfg_q_half_spread     = q_hs_s2;
+    assign cfg_q_qty             = q_qty_s2;
+    assign cfg_h_we              = (h_we_s2 ^ h_we_s3);
+    assign cfg_h_group           = h_grp_s2;
+    assign cfg_h_enabled         = h_en_s2;
+    assign cfg_h_sym             = h_sym_s2;
+    assign cfg_h_thresh_q8       = h_thr_s2;
+    assign cfg_h_max_qty         = h_mqty_s2;
 
 endmodule

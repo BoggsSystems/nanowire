@@ -104,6 +104,16 @@ module nanowire_appliance_top
     logic [1:0]         cfg_mass_cxl_mask;
     logic [7:0]         cfg_mass_cxl_min_delta;
 
+    logic [31:0]        cfg_feature_mask;
+    logic               cfg_acct_we;
+    logic [9:0]         cfg_acct_id;
+    logic               cfg_acct_enabled;
+    logic               cfg_acct_kill;
+    logic [15:0]        cfg_acct_max_qty;
+    logic [15:0]        cfg_acct_max_collar;
+    logic [15:0]        cfg_acct_max_rate;
+    logic [31:0]        cfg_acct_max_notional;
+
     // -------------------------------------------------------------------------
     // Safety Interlocks: PTP Clock-Lock, Watchdog & Optical Bypass
     // -------------------------------------------------------------------------
@@ -145,7 +155,23 @@ module nanowire_appliance_top
     logic [31:0] cnt_shadow_cancels;
     logic [31:0] cnt_races_absorbed;
     logic [31:0] cnt_mass_cancels;
+    logic [31:0] cnt_sentinel_vetos;
+    logic [31:0] cnt_quotes_emitted;
+    logic [31:0] cnt_hedges_emitted;
     logic [63:0] last_ptp_ts_ns;
+
+    logic               cfg_q_we;
+    logic [9:0]         cfg_q_slot;
+    logic               cfg_q_enabled, cfg_q_is_put;
+    logic signed [15:0] cfg_q_delta_q8, cfg_q_gamma_q8;
+    logic signed [15:0] cfg_q_ref_spot, cfg_q_ref_theo;
+    logic [15:0]        cfg_q_half_spread, cfg_q_qty;
+
+    logic        cfg_h_we;
+    logic [5:0]  cfg_h_group;
+    logic        cfg_h_enabled;
+    logic [9:0]  cfg_h_sym;
+    logic [15:0] cfg_h_thresh_q8, cfg_h_max_qty;
 
     logic        active_bank_r;
     logic        bank_armed_r [2];
@@ -213,6 +239,31 @@ module nanowire_appliance_top
         .cfg_mass_cxl_group    (cfg_mass_cxl_group),
         .cfg_mass_cxl_mask     (cfg_mass_cxl_mask),
         .cfg_mass_cxl_min_delta(cfg_mass_cxl_min_delta),
+        .cfg_feature_mask      (cfg_feature_mask),
+        .cfg_acct_we           (cfg_acct_we),
+        .cfg_acct_id           (cfg_acct_id),
+        .cfg_acct_enabled      (cfg_acct_enabled),
+        .cfg_acct_kill         (cfg_acct_kill),
+        .cfg_acct_max_qty      (cfg_acct_max_qty),
+        .cfg_acct_max_collar   (cfg_acct_max_collar),
+        .cfg_acct_max_rate     (cfg_acct_max_rate),
+        .cfg_acct_max_notional (cfg_acct_max_notional),
+        .cfg_q_we              (cfg_q_we),
+        .cfg_q_slot            (cfg_q_slot),
+        .cfg_q_enabled         (cfg_q_enabled),
+        .cfg_q_is_put          (cfg_q_is_put),
+        .cfg_q_delta_q8        (cfg_q_delta_q8),
+        .cfg_q_gamma_q8        (cfg_q_gamma_q8),
+        .cfg_q_ref_spot        (cfg_q_ref_spot),
+        .cfg_q_ref_theo        (cfg_q_ref_theo),
+        .cfg_q_half_spread     (cfg_q_half_spread),
+        .cfg_q_qty             (cfg_q_qty),
+        .cfg_h_we              (cfg_h_we),
+        .cfg_h_group           (cfg_h_group),
+        .cfg_h_enabled         (cfg_h_enabled),
+        .cfg_h_sym             (cfg_h_sym),
+        .cfg_h_thresh_q8       (cfg_h_thresh_q8),
+        .cfg_h_max_qty         (cfg_h_max_qty),
 
         .st_tx_laser_en        (tx_laser_en),
         .st_bypass_relay_en    (bypass_relay_en),
@@ -226,6 +277,9 @@ module nanowire_appliance_top
         .cnt_shadow_cancels    (cnt_shadow_cancels),
         .cnt_races_absorbed    (cnt_races_absorbed),
         .cnt_mass_cancels      (cnt_mass_cancels),
+        .cnt_sentinel_vetos    (cnt_sentinel_vetos),
+        .cnt_quotes_emitted    (cnt_quotes_emitted),
+        .cnt_hedges_emitted    (cnt_hedges_emitted),
         .last_ptp_ts_ns        (last_ptp_ts_ns)
     );
 
@@ -337,6 +391,141 @@ module nanowire_appliance_top
     logic [1:0]         core_mass_cxl_mask;
     logic [7:0]         core_mass_cxl_min_delta;
 
+    // -------------------------------------------------------------------------
+    // Sentinel Pre-Trade Risk Firewall (SEC 15c3-5 / MiFID II Gate)
+    // -------------------------------------------------------------------------
+    logic               snt_cli_new_valid;
+    logic [9:0]         snt_sym_id;
+    logic               snt_cli_side;
+    logic [31:0]        snt_cli_order_id;
+    logic signed [15:0] snt_cli_price, snt_cli_qty;
+    logic               snt_veto_valid;
+    logic [9:0]         snt_veto_acct, snt_veto_sym;
+    logic [31:0]        snt_veto_oid;
+    logic [5:0]         snt_veto_reason;
+
+    sentinel_risk_gate u_sentinel (
+        .clk                  (clk),
+        .rst_n                (rst_n),
+        .session_reset        (session_reset),
+        .sentinel_en          (cfg_feature_mask[1]),
+        .global_kill_switch   (eff_kill_switch),
+        .cfg_acct_we          (cfg_acct_we),
+        .cfg_acct_id          (cfg_acct_id),
+        .cfg_acct_enabled     (cfg_acct_enabled),
+        .cfg_acct_kill        (cfg_acct_kill),
+        .cfg_acct_max_qty     (cfg_acct_max_qty),
+        .cfg_acct_max_collar  (cfg_acct_max_collar),
+        .cfg_acct_max_rate    (cfg_acct_max_rate),
+        .cfg_acct_max_notional(cfg_acct_max_notional),
+        .md_valid             (wp_md_valid),
+        .md_sym_id            (wp_sym_id),
+        .md_bid_px            (wp_bid_px),
+        .md_ask_px            (wp_ask_px),
+        .in_cli_new_valid     (wp_cli_new_valid),
+        .in_sym_id            (wp_sym_id),
+        .in_cli_side          (wp_cli_side),
+        .in_cli_order_id      (wp_cli_order_id),
+        .in_cli_price         (wp_cli_price),
+        .in_cli_qty           (wp_cli_qty),
+        .exch_rpt_valid       (wp_exch_rpt_valid),
+        .exch_rpt_order_id    (wp_exch_rpt_order_id),
+        .exch_rpt_fill_px     (wp_cli_price),
+        .exch_rpt_fill_qty    (wp_exch_rpt_fill_qty),
+        .out_cli_new_valid    (snt_cli_new_valid),
+        .out_sym_id           (snt_sym_id),
+        .out_cli_side         (snt_cli_side),
+        .out_cli_order_id     (snt_cli_order_id),
+        .out_cli_price        (snt_cli_price),
+        .out_cli_qty          (snt_cli_qty),
+        .veto_valid           (snt_veto_valid),
+        .veto_acct            (snt_veto_acct),
+        .veto_sym             (snt_veto_sym),
+        .veto_oid             (snt_veto_oid),
+        .veto_reason          (snt_veto_reason),
+        .cnt_sentinel_vetos   (cnt_sentinel_vetos)
+    );
+
+    // -------------------------------------------------------------------------
+    // Nanowire Quoter — Hardware Delta-Gamma Options Auto-Quoter
+    // -------------------------------------------------------------------------
+    logic               q_quote_valid;
+    logic [9:0]         q_quote_slot;
+    logic [5:0]         q_quote_group;
+    logic signed [15:0] q_quote_bid, q_quote_ask;
+    logic [15:0]        q_quote_qty;
+
+    quoter_options_engine u_quoter (
+        .clk                (clk),
+        .rst_n              (rst_n),
+        .session_reset      (session_reset),
+        .quoter_en          (cfg_feature_mask[2]),
+        .global_kill_switch (eff_kill_switch),
+        .mass_cxl_suppress  (core_mass_cxl_valid),
+        .cfg_sym_we         (cfg_sym_we),
+        .cfg_sym_slot       (cfg_sym_slot),
+        .cfg_sym_group_id   (cfg_sym_group_id),
+        .cfg_sym_opt_role   (cfg_sym_opt_role),
+        .cfg_q_we           (cfg_q_we),
+        .cfg_q_slot         (cfg_q_slot),
+        .cfg_q_enabled      (cfg_q_enabled),
+        .cfg_q_is_put       (cfg_q_is_put),
+        .cfg_q_delta_q8     (cfg_q_delta_q8),
+        .cfg_q_gamma_q8     (cfg_q_gamma_q8),
+        .cfg_q_ref_spot     (cfg_q_ref_spot),
+        .cfg_q_ref_theo     (cfg_q_ref_theo),
+        .cfg_q_half_spread  (cfg_q_half_spread),
+        .cfg_q_qty          (cfg_q_qty),
+        .md_valid           (wp_md_valid),
+        .md_sym_id          (wp_sym_id),
+        .md_bid_px          (wp_bid_px),
+        .md_ask_px          (wp_ask_px),
+        .quote_valid        (q_quote_valid),
+        .quote_slot         (q_quote_slot),
+        .quote_group        (q_quote_group),
+        .quote_bid          (q_quote_bid),
+        .quote_ask          (q_quote_ask),
+        .quote_qty          (q_quote_qty),
+        .cnt_quotes_emitted (cnt_quotes_emitted)
+    );
+
+    // -------------------------------------------------------------------------
+    // Nanowire Hedger — Hardware Auto-Delta Hedger (0xC5)
+    // -------------------------------------------------------------------------
+    logic        h_hedge_valid;
+    logic [9:0]  h_hedge_sym;
+    logic [5:0]  h_hedge_group;
+    logic        h_hedge_side;
+    logic [15:0] h_hedge_qty;
+
+    hedger_delta_engine u_hedger (
+        .clk                (clk),
+        .rst_n              (rst_n),
+        .session_reset      (session_reset),
+        .hedger_en          (cfg_feature_mask[3]),
+        .global_kill_switch (eff_kill_switch),
+        .cfg_q_we           (cfg_q_we),
+        .cfg_q_slot         (cfg_q_slot),
+        .cfg_q_delta_q8     (cfg_q_delta_q8),
+        .cfg_h_we           (cfg_h_we),
+        .cfg_h_group        (cfg_h_group),
+        .cfg_h_enabled      (cfg_h_enabled),
+        .cfg_h_sym          (cfg_h_sym),
+        .cfg_h_thresh_q8    (cfg_h_thresh_q8),
+        .cfg_h_max_qty      (cfg_h_max_qty),
+        .exch_rpt_valid     (wp_exch_rpt_valid),
+        .exch_rpt_type      (wp_exch_rpt_type),
+        .exch_rpt_side      (wp_exch_rpt_side),
+        .exch_rpt_sym_id    (wp_sym_id),
+        .exch_rpt_fill_qty  (wp_exch_rpt_fill_qty),
+        .hedge_valid        (h_hedge_valid),
+        .hedge_sym          (h_hedge_sym),
+        .hedge_group        (h_hedge_group),
+        .hedge_side         (h_hedge_side),
+        .hedge_qty          (h_hedge_qty),
+        .cnt_hedges_emitted (cnt_hedges_emitted)
+    );
+
     nanowire_bram_core u_core (
         .clk                   (clk),
         .rst_n                 (rst_n),
@@ -384,13 +573,13 @@ module nanowire_appliance_top
         .md_order_qty          (wp_order_qty),
         .md_lead_mid           (wp_lead_mid),
         .md_liq_signed         (wp_liq_signed),
-        .ord_sym_id            (wp_sym_id),
-        .cli_new_valid         (wp_cli_new_valid),
+        .ord_sym_id            (snt_cli_new_valid ? snt_sym_id : wp_sym_id),
+        .cli_new_valid         (snt_cli_new_valid),
         .cli_cxl_valid         (wp_cli_cxl_valid),
-        .cli_side              (wp_cli_side),
-        .cli_order_id          (wp_cli_order_id),
-        .cli_price             (wp_cli_price),
-        .cli_qty               (wp_cli_qty),
+        .cli_side              (snt_cli_new_valid ? snt_cli_side : wp_cli_side),
+        .cli_order_id          (snt_cli_new_valid ? snt_cli_order_id : wp_cli_order_id),
+        .cli_price             (snt_cli_new_valid ? snt_cli_price : wp_cli_price),
+        .cli_qty               (snt_cli_new_valid ? snt_cli_qty : wp_cli_qty),
         .exch_rpt_valid        (wp_exch_rpt_valid),
         .exch_rpt_type         (wp_exch_rpt_type),
         .exch_rpt_side         (wp_exch_rpt_side),
@@ -475,10 +664,26 @@ module nanowire_appliance_top
         .hw_cxl_frame      (core_hw_cxl_frame),
         .hw_cxl_seq        (core_hw_cxl_seq),
         .tcp_seq_offset    (core_tcp_seq_offset),
-        .mass_cxl_valid    (core_mass_cxl_valid),
-        .mass_cxl_group    (core_mass_cxl_group),
-        .mass_cxl_mask     (core_mass_cxl_mask),
-        .mass_cxl_min_delta(core_mass_cxl_min_delta),
+        .mass_cxl_valid       (core_mass_cxl_valid),
+        .mass_cxl_group       (core_mass_cxl_group),
+        .mass_cxl_mask        (core_mass_cxl_mask),
+        .mass_cxl_min_delta   (core_mass_cxl_min_delta),
+        .sentinel_veto_valid  (snt_veto_valid),
+        .sentinel_veto_acct   (snt_veto_acct),
+        .sentinel_veto_sym    (snt_veto_sym),
+        .sentinel_veto_oid    (snt_veto_oid),
+        .sentinel_veto_reason (snt_veto_reason),
+        .quoter_valid         (q_quote_valid),
+        .quoter_slot          (q_quote_slot),
+        .quoter_group         (q_quote_group),
+        .quoter_bid           (q_quote_bid),
+        .quoter_ask           (q_quote_ask),
+        .quoter_qty           (q_quote_qty),
+        .hedger_valid         (h_hedge_valid),
+        .hedger_sym           (h_hedge_sym),
+        .hedger_group         (h_hedge_group),
+        .hedger_side          (h_hedge_side),
+        .hedger_qty           (h_hedge_qty),
         .tap_valid         (tap_flags_w != 4'd0),
         .tap_ptp_ts_ns     (ptp_ts_ns),
         .tap_sym_id        (core_evt_sym),
@@ -497,7 +702,7 @@ module nanowire_appliance_top
     );
 
     logic _unused_top_ok;
-    assign _unused_top_ok = &{1'b0, wp_ptp_ts_ns[0], cfg_bank_crc[0], lut_hit_unused, lut_sym_unused, core_quote_ok_unused};
+    assign _unused_top_ok = &{1'b0, wp_ptp_ts_ns[0], cfg_bank_crc[0], cfg_feature_mask[31:4], cfg_feature_mask[0], lut_hit_unused, lut_sym_unused, core_quote_ok_unused};
 
     // -------------------------------------------------------------------------
     // Inline Formal / SVA Hardware Safety Proofs

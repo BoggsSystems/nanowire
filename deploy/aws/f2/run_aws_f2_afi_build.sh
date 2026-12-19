@@ -114,6 +114,9 @@ scp "${SSH_OPTS[@]}" \
     "${REPO_DIR}/rtl/axi_lite_csr.sv" \
     "${REPO_DIR}/rtl/wire_parser.sv" \
     "${REPO_DIR}/rtl/cancel_emitter.sv" \
+    "${REPO_DIR}/rtl/sentinel_risk_gate.sv" \
+    "${REPO_DIR}/rtl/quoter_options_engine.sv" \
+    "${REPO_DIR}/rtl/hedger_delta_engine.sv" \
     "${REPO_DIR}/rtl/nanowire_bram_core.sv" \
     "${REPO_DIR}/rtl/nanowire_appliance_top.sv" \
     "${SCRIPT_DIR}/cl_nanowire_ocl_shim.sv" \

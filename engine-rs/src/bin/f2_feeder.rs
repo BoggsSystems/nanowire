@@ -86,6 +86,9 @@ struct ShadowAuditLogger {
     seq: u64,
     c1_triggers: u64,
     c2_triggers: u64,
+    c3_vetos: u64,
+    c4_quotes: u64,
+    c5_hedges: u64,
     prev_hash: String,
 }
 
@@ -100,21 +103,47 @@ impl ShadowAuditLogger {
             seq: 0,
             c1_triggers: 0,
             c2_triggers: 0,
+            c3_vetos: 0,
+            c4_quotes: 0,
+            c5_hedges: 0,
             prev_hash: "0".repeat(64),
         })
     }
 
     fn record_oe_frame(&mut self, ob0: u64, ob1: u64) -> std::io::Result<()> {
         let opcode = (ob0 & 0xFF) as u8;
-        let symbol_id = if opcode == 0xC1 { ((ob0 >> 8) & 0x3FF) as u16 } else { 0 };
-        let group_id = if opcode == 0xC2 { ((ob0 >> 8) & 0x3F) as u16 } else { 0 };
-        let side_mask = if opcode == 0xC2 { ((ob0 >> 14) & 0x3) as u8 } else { 0 };
+        let symbol_id = match opcode {
+            0xC1 => ((ob0 >> 8) & 0x3FF) as u16,
+            0xC3 => ((ob0 >> 14) & 0x3FF) as u16,
+            0xC4 => (ob1 & 0x3FF) as u16, // strike_slot for 0xC4 Quoter
+            0xC5 => ((ob0 >> 8) & 0x3FF) as u16, // hedge_sym for 0xC5 Hedger
+            _ => 0,
+        };
+        let group_id = match opcode {
+            0xC2 => ((ob0 >> 8) & 0x3F) as u16,
+            0xC3 => (ob1 & 0x3FF) as u16, // account_id for 0xC3 Sentinel VETO
+            0xC4 => ((ob1 >> 10) & 0x3F) as u16, // group_id for 0xC4 Quoter
+            0xC5 => (ob1 & 0x3F) as u16, // group_id for 0xC5 Hedger
+            _ => 0,
+        };
+        let side_mask = match opcode {
+            0xC2 => ((ob0 >> 14) & 0x3) as u8,
+            0xC3 => ((ob0 >> 24) & 0x3F) as u8, // 6-bit veto reason_mask for 0xC3
+            0xC5 => ((ob0 >> 18) & 0x1) as u8, // hedge_side (0=BUY, 1=SELL) for 0xC5
+            _ => 0,
+        };
         let hw_ts_ns = ob1;
 
         if opcode == 0xC1 {
             self.c1_triggers += 1;
         } else if opcode == 0xC2 {
             self.c2_triggers += 1;
+        } else if opcode == 0xC3 {
+            self.c3_vetos += 1;
+        } else if opcode == 0xC4 {
+            self.c4_quotes += 1;
+        } else if opcode == 0xC5 {
+            self.c5_hedges += 1;
         }
 
         let canonical = format!(
@@ -150,9 +179,9 @@ impl ShadowAuditLogger {
         let records_sha256 = sha256_hex(&raw_records);
         let manifest_path = format!("{}.manifest.json", self.path);
         let manifest_json = format!(
-            "{{\n  \"agfi_id\": \"{}\",\n  \"model_crc16\": \"{}\",\n  \"total_ticks\": {},\n  \"total_triggers\": {},\n  \"c1_triggers\": {},\n  \"c2_triggers\": {},\n  \"p50_ns\": {},\n  \"p99_ns\": {},\n  \"chain_head_hash\": \"{}\",\n  \"records_file\": \"{}\",\n  \"records_sha256\": \"{}\"\n}}\n",
+            "{{\n  \"agfi_id\": \"{}\",\n  \"model_crc16\": \"{}\",\n  \"total_ticks\": {},\n  \"total_triggers\": {},\n  \"c1_triggers\": {},\n  \"c2_triggers\": {},\n  \"c3_vetos\": {},\n  \"c4_quotes\": {},\n  \"c5_hedges\": {},\n  \"p50_ns\": {},\n  \"p99_ns\": {},\n  \"chain_head_hash\": \"{}\",\n  \"records_file\": \"{}\",\n  \"records_sha256\": \"{}\"\n}}\n",
             self.agfi_id, self.model_crc16, total_ticks, self.seq,
-            self.c1_triggers, self.c2_triggers, p50_ns, p99_ns,
+            self.c1_triggers, self.c2_triggers, self.c3_vetos, self.c4_quotes, self.c5_hedges, p50_ns, p99_ns,
             self.prev_hash, self.path, records_sha256
         );
         fs::write(&manifest_path, manifest_json.as_bytes())?;
@@ -659,6 +688,9 @@ mod bar4_sysfs {
         let mut lats = Vec::with_capacity(n_beats);
         let mut c1_cnt = 0u64;
         let mut c2_cnt = 0u64;
+        let mut c3_cnt = 0u64;
+        let mut c4_cnt = 0u64;
+        let mut c5_cnt = 0u64;
         let t_start = Instant::now();
 
         for b in 0..n_beats {
@@ -679,7 +711,10 @@ mod bar4_sysfs {
                         let op = (ob0 & 0xFF) as u8;
                         if op == 0xC1 { c1_cnt += 1; }
                         else if op == 0xC2 { c2_cnt += 1; }
-                        if op == 0xC1 || op == 0xC2 {
+                        else if op == 0xC3 { c3_cnt += 1; }
+                        else if op == 0xC4 { c4_cnt += 1; }
+                        else if op == 0xC5 { c5_cnt += 1; }
+                        if op == 0xC1 || op == 0xC2 || op == 0xC3 || op == 0xC4 || op == 0xC5 {
                             if let Some(ref mut l) = logger {
                                 l.record_oe_frame(ob0, ob1)?;
                             }
@@ -702,7 +737,10 @@ mod bar4_sysfs {
                 let op = (ob0 & 0xFF) as u8;
                 if op == 0xC1 { c1_cnt += 1; }
                 else if op == 0xC2 { c2_cnt += 1; }
-                if op == 0xC1 || op == 0xC2 {
+                else if op == 0xC3 { c3_cnt += 1; }
+                else if op == 0xC4 { c4_cnt += 1; }
+                else if op == 0xC5 { c5_cnt += 1; }
+                if op == 0xC1 || op == 0xC2 || op == 0xC3 || op == 0xC4 || op == 0xC5 {
                     if let Some(ref mut l) = logger {
                         l.record_oe_frame(ob0, ob1)?;
                     }
@@ -721,8 +759,8 @@ mod bar4_sysfs {
         let p99 = lats[(lats.len() * 99) / 100];
         let mtps = ((n_beats * 2) as f64 / elapsed) / 1e6;
         println!(
-            "F2_FEEDER_BAR4 PASS: ticks={} hw_rx={} hw_oe={} | {:.2} M ticks/sec | P50={} ns P99={} ns | 0xC1={} 0xC2={}",
-            n_beats * 2, hw_rx, hw_oe, mtps, p50, p99, c1_cnt, c2_cnt
+            "F2_FEEDER_BAR4 PASS: ticks={} hw_rx={} hw_oe={} | {:.2} M ticks/sec | P50={} ns P99={} ns | 0xC1={} 0xC2={} 0xC3={} 0xC4={} 0xC5={}",
+            n_beats * 2, hw_rx, hw_oe, mtps, p50, p99, c1_cnt, c2_cnt, c3_cnt, c4_cnt, c5_cnt
         );
         if let Some(l) = logger {
             l.finish((n_beats * 2) as u64, p50, p99, kms_key_id, s3_worm_uri, worm_mode, worm_retain_until)?;
