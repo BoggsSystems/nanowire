@@ -321,37 +321,66 @@ def train_symbol_bank(
 
     toxic_sell = int(spec["risk"]["toxic_sell_thresh"])
     toxic_buy = int(spec["risk"]["toxic_buy_thresh"])
+    avg_spread = float(np.mean(ask_px[:split] - bid_px[:split]))
+    rec_skew_shift = 7 if avg_spread <= 2.0 else (5 if avg_spread <= 6.0 else 3)
+
     p95 = float(np.percentile(np.abs(train_preds), 95))
-    scale = min(64.0, max(4.0, 18.0 / p95)) if p95 > 1e-4 else 12.0
+    base_scale = min(64.0, max(4.0, 18.0 / p95)) if p95 > 1e-4 else 12.0
+
+    # Vectorized Net-P&L + Benign Fill-Retention Auto-Tuner on validation slice (split .. n - horizon - 1)
+    val_end = n - horizon - 1
+    X_val = X[split:val_end]
+    val_preds = model.predict(X_val)
+    v_bpx = bid_px[split:val_end].astype(np.float64)
+    v_apx = ask_px[split:val_end].astype(np.float64)
+    v_tsq = trade_sq[split:val_end]
+    v_nbpx = bid_px[split + 1 : val_end + 1]
+    v_napx = ask_px[split + 1 : val_end + 1]
+    v_mnow = mid[split:val_end].astype(np.float64)
+    v_mnext = mid[split + horizon : val_end + horizon].astype(np.float64)
+
+    v_hit_bid = (v_tsq < 0) | (v_napx <= v_bpx)
+    v_hit_ask = (~v_hit_bid) & ((v_tsq > 0) | (v_nbpx >= v_apx))
+    v_bid_mo = ((v_mnext - v_bpx) / np.maximum(1.0, v_bpx)) * 1e4
+    v_ask_mo = ((v_apx - v_mnext) / np.maximum(1.0, v_apx)) * 1e4
+    v_toxic_sell = (v_mnext - v_mnow) <= -2.0
+    v_toxic_buy = (v_mnext - v_mnow) >= 2.0
+    v_benign = (v_hit_bid & (~v_toxic_sell)) | (v_hit_ask & (~v_toxic_buy))
+    benign_total = int(np.sum(v_benign))
+    a_net_bps = float(np.sum(v_bid_mo[v_hit_bid]) + np.sum(v_ask_mo[v_hit_ask]))
+
+    best_scale = base_scale * 0.05
+    best_net_bps = a_net_bps
+    found_better = False
+    for mult in [0.05, 0.15, 0.30, 0.50, 0.75, 1.0, 1.35]:
+        cand = base_scale * mult
+        v_scores = np.rint(val_preds * cand)
+        keep_bid = v_hit_bid & (v_scores > toxic_sell)
+        keep_ask = v_hit_ask & (v_scores < toxic_buy)
+        benign_kept = int(np.sum((keep_bid & (~v_toxic_sell)) | (keep_ask & (~v_toxic_buy))))
+        retention = benign_kept / max(1, benign_total)
+        cand_net_bps = float(np.sum(v_bid_mo[keep_bid]) + np.sum(v_ask_mo[keep_ask]))
+        if retention >= 0.75 and cand_net_bps > best_net_bps:
+            best_net_bps = cand_net_bps
+            best_scale = cand
+            found_better = True
+
+    if not found_better:
+        best_scale = base_scale * 0.05
 
     dump = model.booster_.dump_model()
-
-    def _raw_leaf_vals(node: dict) -> list[float]:
-        if "leaf_value" in node:
-            return [float(node["leaf_value"])]
-        return _raw_leaf_vals(node["left_child"]) + _raw_leaf_vals(node["right_child"])
-
-    raw_min = sum(min(_raw_leaf_vals(t["tree_structure"])) for t in dump["tree_info"])
-    raw_max = sum(max(_raw_leaf_vals(t["tree_structure"])) for t in dump["tree_info"])
-
     conv = lgb_node_to_hw_tree_d3 if v2 else lgb_node_to_hw_tree
-    hw_trees = [conv(t["tree_structure"], scale) for t in dump["tree_info"]]
+    hw_trees = [conv(t["tree_structure"], best_scale) for t in dump["tree_info"]]
     min_sum = sum(min(t["leaves"]) for t in hw_trees)
     max_sum = sum(max(t["leaves"]) for t in hw_trees)
 
-    if min_sum > toxic_sell or max_sum < toxic_buy:
-        needed_scales = [scale]
-        if min_sum > toxic_sell and raw_min < -1e-9:
-            needed_scales.append((toxic_sell * 1.4) / raw_min)
-        if max_sum < toxic_buy and raw_max > 1e-9:
-            needed_scales.append((toxic_buy * 1.4) / raw_max)
-        scale = min(4096.0, max(needed_scales))
-        hw_trees = [conv(t["tree_structure"], scale) for t in dump["tree_info"]]
-        min_sum = sum(min(t["leaves"]) for t in hw_trees)
-        max_sum = sum(max(t["leaves"]) for t in hw_trees)
-
     crc16 = compute_bank_crc16_v2(hw_trees) if v2 else compute_bank_crc16(hw_trees)
-    return hw_trees, {"crc16": f"0x{crc16:04X}", "score_range": [min_sum, max_sum], "scale": round(scale, 2)}
+    return hw_trees, {
+        "crc16": f"0x{crc16:04X}",
+        "score_range": [min_sum, max_sum],
+        "scale": round(best_scale, 2),
+        "skew_shift": rec_skew_shift,
+    }
 
 
 def evaluate_symbol(
@@ -371,6 +400,8 @@ def evaluate_symbol(
         raise RuntimeError(f"Insufficient ticks in {csv_gz_path}: {n}")
 
     eval_spec = copy.deepcopy(spec)
+    if bank_meta and "skew_shift" in bank_meta:
+        eval_spec["risk"]["skew_shift"] = int(bank_meta["skew_shift"])
     if v2:
         # Build 8-profile container where profile_id's Bank 1 holds custom_bank1
         eval_spec["profiles"] = [[custom_bank1 or [], custom_bank1 or []] for _ in range(8)]
@@ -461,6 +492,7 @@ def evaluate_symbol(
         "ticks_processed": n,
         "desk_a_fills": naive_fills,
         "desk_b_fills": nw_fills,
+        "fill_retention_pct": round(100.0 * nw_fills / max(1, naive_fills), 1),
         "toxic_sweeps_avoided": nw_toxic_avoided,
         "hw_cancels_0xC1": hw_cancels,
         "desk_a_markout_bps": round(avg_a, 3),
@@ -542,12 +574,12 @@ def main() -> None:
         f"- **HardenedGateway Chaos Drills:** `{gw_res['status']}` (seq-gap halt/resync, fail-closed `0xC2`, orphan order cancel)",
         f"- **Total Toxic Sweeps Avoided:** `{total_avoided:,}` | **Mean Markout Lift:** `{avg_lift:+.3f} bps`",
         "",
-        "| Symbol | Bank CRC | Ticks | Desk A Fills | Desk B Fills | Toxic Avoided | Desk A Markout | Desk B Markout | Lift (bps) | Max Inv (A -> B) |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Symbol | Bank CRC | Ticks | Fills Kept | Toxic Avoided | Desk A Markout | Desk B Markout | Lift (bps) | Max Inv (A -> B) |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in results:
         md_lines.append(
-            f"| {r['symbol']} | `{r['bank_crc16']}` | {r['ticks_processed']:,} | {r['desk_a_fills']:,} | {r['desk_b_fills']:,} | {r['toxic_sweeps_avoided']:,} | {r['desk_a_markout_bps']:+.3f} | {r['desk_b_markout_bps']:+.3f} | {r['markout_lift_bps']:+.3f} | {r['desk_a_max_inv']} -> {r['desk_b_max_inv']} |"
+            f"| {r['symbol']} | `{r['bank_crc16']}` | {r['ticks_processed']:,} | {r['fill_retention_pct']}% | {r['toxic_sweeps_avoided']:,} | {r['desk_a_markout_bps']:+.3f} | {r['desk_b_markout_bps']:+.3f} | {r['markout_lift_bps']:+.3f} | {r['desk_a_max_inv']} -> {r['desk_b_max_inv']} |"
         )
     Path(args.out_md).write_text("\n".join(md_lines) + "\n")
 
