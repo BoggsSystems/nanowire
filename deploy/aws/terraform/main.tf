@@ -61,6 +61,7 @@ resource "aws_kms_alias" "shadow_audit_sign" {
 resource "aws_s3_bucket" "worm_audit" {
   bucket              = "${local.name_prefix}-worm-audit-${data.aws_caller_identity.current.account_id}"
   object_lock_enabled = true
+  force_destroy       = var.force_destroy_worm_bucket
 
   tags = merge(local.common_tags, { Name = "${local.name_prefix}-worm-audit" })
 }
@@ -110,7 +111,7 @@ resource "random_password" "model_hmac_secret" {
 resource "aws_secretsmanager_secret" "control_plane" {
   name                    = "${local.name_prefix}/control-plane-secrets"
   description             = "Nanowire™ production model HMAC secret (mTLS enforces client identity)"
-  recovery_window_in_days = 7
+  recovery_window_in_days = var.secret_recovery_window_days
 
   tags = local.common_tags
 }
@@ -210,7 +211,7 @@ resource "aws_instance" "nanowire_f2" {
   subnet_id                   = var.private_subnet_id
   vpc_security_group_ids      = [aws_security_group.nanowire_f2.id]
   iam_instance_profile        = aws_iam_instance_profile.nanowire_f2.name
-  associate_public_ip_address = false
+  associate_public_ip_address = var.associate_public_ip
 
   metadata_options {
     http_endpoint               = "enabled"
@@ -220,13 +221,21 @@ resource "aws_instance" "nanowire_f2" {
 
   root_block_device {
     volume_type = "gp3"
-    volume_size = 100
+    volume_size = 150
     encrypted   = true
   }
 
   user_data = <<-EOF
     #!/usr/bin/env bash
     set -euo pipefail
+    if ! systemctl is-active --quiet amazon-ssm-agent; then
+      dnf install -y https://s3.amazonaws.com/ec2-downloads-windows/SSMAgent/latest/linux_amd64/amazon-ssm-agent.rpm || true
+      systemctl enable --now amazon-ssm-agent || true
+    fi
+    if [ ! -x /usr/local/bin/fpga-load-local-image ]; then
+      git clone --depth 1 https://github.com/aws/aws-fpga.git /opt/aws-fpga >/dev/null 2>&1 || true
+      (cd /opt/aws-fpga && source ./sdk_setup.sh >/dev/null 2>&1) || true
+    fi
     mkdir -p /opt/nanowire/certs /opt/nanowire/data
     cat >/etc/nanowire.env <<ENV
     NANOWIRE_ENV=production
@@ -246,7 +255,7 @@ resource "aws_instance" "nanowire_f2" {
 
     [Service]
     EnvironmentFile=/etc/nanowire.env
-    ExecStartPre=/usr/bin/fpga-load-local-image -S 0 -I ${var.agfi_id}
+    ExecStartPre=/usr/local/bin/fpga-load-local-image -S 0 -I ${var.agfi_id}
     ExecStart=/usr/bin/python3 /opt/nanowire/control-plane/server.py \\
       --production \\
       --host 0.0.0.0 --port 8443 \\

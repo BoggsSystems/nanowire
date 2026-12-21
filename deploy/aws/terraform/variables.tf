@@ -67,3 +67,21 @@ variable "op_mode" {
     error_message = "op_mode must be SHADOW_TAP, RISK_FIREWALL_ONLY, or FULL_SHIELD."
   }
 }
+
+variable "associate_public_ip" {
+  description = "Keep false in private customer VPCs; set true only for ephemeral smoke tests without a NAT gateway."
+  type        = bool
+  default     = false
+}
+
+variable "force_destroy_worm_bucket" {
+  description = "Keep false in production; set true only for ephemeral test teardown."
+  type        = bool
+  default     = false
+}
+
+variable "secret_recovery_window_days" {
+  description = "Secrets Manager recovery window (7-30 in production; 0 for immediate smoke-test cleanup)."
+  type        = number
+  default     = 7
+}

@@ -18,7 +18,7 @@ APPLIANCE_SRCS = \
 	rtl/nanowire_bram_core.sv \
 	rtl/nanowire_appliance_top.sv
 
-.PHONY: quant sim tracker appliance parsers cosim rust control-test all clean
+.PHONY: quant sim tracker appliance parsers fuzz cosim rust control-test all clean
 
 quant:
 	python3 quant/train_gbdt.py
@@ -52,7 +52,13 @@ parsers:
 	verilator $(VERILATOR_FLAGS) --Mdir obj_dir_parsers rtl/parser_sbe.sv rtl/parser_ouch50.sv rtl/parsers_tb_top.sv sim/tb_parsers.cpp --top-module parsers_tb_top
 	./obj_dir_parsers/Vparsers_tb_top
 
+fuzz:
+	PATH="/usr/bin:$$PATH" verilator $(VERILATOR_FLAGS) --Mdir obj_dir_fuzz $(APPLIANCE_SRCS) sim/tb_rtl_fuzz.cpp --top-module nanowire_appliance_top
+	./obj_dir_fuzz/Vnanowire_appliance_top
+	PATH="/usr/bin:$$PATH" verilator $(VERILATOR_FLAGS) --Mdir obj_dir_parsers_fuzz rtl/parser_sbe.sv rtl/parser_ouch50.sv rtl/parsers_tb_top.sv sim/tb_parsers_fuzz.cpp --top-module parsers_tb_top
+	./obj_dir_parsers_fuzz/Vparsers_tb_top
+
 all: quant sim appliance parsers cosim rust control-test
 
 clean:
-	rm -rf obj_dir obj_dir_tracker obj_dir_appliance obj_dir_parsers engine-rs/target sim/vectors.csv sim/banks.csv *.vcd
+	rm -rf obj_dir obj_dir_tracker obj_dir_appliance obj_dir_parsers obj_dir_fuzz obj_dir_parsers_fuzz engine-rs/target sim/vectors.csv sim/banks.csv *.vcd
