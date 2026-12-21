@@ -209,10 +209,20 @@ def main() -> None:
     parser.add_argument("--input", default=None, help="Optional .csv or .csv.gz L2 stream")
     parser.add_argument("--ticks", type=int, default=20000)
     parser.add_argument("--horizon", type=int, default=5)
+    parser.add_argument("--max-rows", type=int, default=0, help="Optional cap on rows loaded from input CSV (0 = all)")
     args = parser.parse_args()
 
     if args.input:
         bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid, liq_sq, mid = load_csv_stream(Path(args.input))
+        if args.max_rows > 0 and len(bid_px) > args.max_rows:
+            bid_px = bid_px[:args.max_rows]
+            bid_qty = bid_qty[:args.max_rows]
+            ask_px = ask_px[:args.max_rows]
+            ask_qty = ask_qty[:args.max_rows]
+            trade_sq = trade_sq[:args.max_rows]
+            lead_mid = lead_mid[:args.max_rows]
+            liq_sq = liq_sq[:args.max_rows]
+            mid = mid[:args.max_rows]
         src_label = f"Live CSV ({args.input})"
         split = int(len(bid_px) * 0.6)
     else:
@@ -257,6 +267,12 @@ def main() -> None:
     else:
         corr = 0.0
 
+    spec_path = Path(__file__).resolve().parent.parent / "spec" / "nanowire.json"
+    with spec_path.open() as f:
+        spec = json.load(f)
+    toxic_sell = int(spec["risk"]["toxic_sell_thresh"])
+    toxic_buy = int(spec["risk"]["toxic_buy_thresh"])
+
     p95 = float(np.percentile(np.abs(train_preds), 95))
     if args.input and p95 > 1e-4:
         scale = min(64.0, max(4.0, 18.0 / p95))
@@ -264,12 +280,31 @@ def main() -> None:
         scale = 12.0
 
     dump = model.booster_.dump_model()
-    hw_trees = [lgb_node_to_hw_tree(t["tree_structure"], scale) for t in dump["tree_info"]]
-    importances = dict(zip(FEAT_NAMES, model.feature_importances_.tolist()))
 
-    spec_path = Path(__file__).resolve().parent.parent / "spec" / "nanowire.json"
-    with spec_path.open() as f:
-        spec = json.load(f)
+    def _raw_leaf_vals(node: dict) -> list[float]:
+        if "leaf_value" in node:
+            return [float(node["leaf_value"])]
+        return _raw_leaf_vals(node["left_child"]) + _raw_leaf_vals(node["right_child"])
+
+    raw_min = sum(min(_raw_leaf_vals(t["tree_structure"])) for t in dump["tree_info"])
+    raw_max = sum(max(_raw_leaf_vals(t["tree_structure"])) for t in dump["tree_info"])
+
+    hw_trees = [lgb_node_to_hw_tree(t["tree_structure"], scale) for t in dump["tree_info"]]
+    min_sum = sum(min(t["leaves"]) for t in hw_trees)
+    max_sum = sum(max(t["leaves"]) for t in hw_trees)
+
+    if min_sum > toxic_sell or max_sum < toxic_buy:
+        needed_scales = [scale]
+        if min_sum > toxic_sell and raw_min < -1e-9:
+            needed_scales.append((toxic_sell * 1.4) / raw_min)
+        if max_sum < toxic_buy and raw_max > 1e-9:
+            needed_scales.append((toxic_buy * 1.4) / raw_max)
+        scale = min(4096.0, max(needed_scales))
+        hw_trees = [lgb_node_to_hw_tree(t["tree_structure"], scale) for t in dump["tree_info"]]
+        min_sum = sum(min(t["leaves"]) for t in hw_trees)
+        max_sum = sum(max(t["leaves"]) for t in hw_trees)
+
+    importances = dict(zip(FEAT_NAMES, model.feature_importances_.tolist()))
 
     spec["banks"][1] = hw_trees
     with spec_path.open("w") as f:
@@ -284,6 +319,7 @@ def main() -> None:
     print(f"  Out-of-Sample Corr : {corr:.4f} (forward {args.horizon}-tick move)")
     print(f"  Feature Splits     : {importances}")
     print(f"  Exported Bank 1    : 4 depth-2 quantized trees (scale={scale:.2f})")
+    print(f"  Reachable Score    : [{min_sum}, {max_sum}] vs Thresholds [{toxic_sell}, {toxic_buy}]")
     print("==========================================================")
 
 

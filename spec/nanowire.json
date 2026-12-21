@@ -70,59 +70,59 @@
     ],
     [
       {
-        "root_feat": 4,
-        "root_thresh": 4,
-        "left_feat": 0,
-        "left_thresh": 4,
-        "right_feat": 0,
-        "right_thresh": 4,
-        "leaves": [
-          -2,
-          1,
-          1,
-          2
-        ]
-      },
-      {
-        "root_feat": 0,
-        "root_thresh": 3,
-        "left_feat": 0,
-        "left_thresh": 2,
-        "right_feat": 0,
-        "right_thresh": 4,
-        "leaves": [
-          -1,
-          2,
-          -2,
-          1
-        ]
-      },
-      {
-        "root_feat": 0,
-        "root_thresh": 5,
-        "left_feat": 0,
-        "left_thresh": 4,
-        "right_feat": 0,
-        "right_thresh": 6,
-        "leaves": [
-          0,
-          2,
-          -4,
-          2
-        ]
-      },
-      {
-        "root_feat": 4,
-        "root_thresh": 3,
-        "left_feat": 3,
-        "left_thresh": 3,
-        "right_feat": 0,
+        "root_feat": 1,
+        "root_thresh": 16,
+        "left_feat": 2,
+        "left_thresh": 1,
+        "right_feat": 2,
         "right_thresh": 3,
         "leaves": [
-          -2,
-          -9,
+          -6,
           1,
-          0
+          5,
+          25
+        ]
+      },
+      {
+        "root_feat": 4,
+        "root_thresh": 373,
+        "left_feat": 2,
+        "left_thresh": -1,
+        "right_feat": 4,
+        "right_thresh": 543,
+        "leaves": [
+          -16,
+          -2,
+          5,
+          129
+        ]
+      },
+      {
+        "root_feat": 2,
+        "root_thresh": 2,
+        "left_feat": 4,
+        "left_thresh": 336,
+        "right_feat": 2,
+        "right_thresh": 3,
+        "leaves": [
+          -6,
+          0,
+          2,
+          12
+        ]
+      },
+      {
+        "root_feat": 1,
+        "root_thresh": 1031,
+        "left_feat": 2,
+        "left_thresh": -1,
+        "right_feat": 0,
+        "right_thresh": 1,
+        "leaves": [
+          -9,
+          -1,
+          1,
+          8
         ]
       }
     ]

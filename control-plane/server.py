@@ -7,6 +7,9 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
+import ssl
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +19,51 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 OP_MODES = {"SHADOW_TAP": 0, "RISK_FIREWALL_ONLY": 1, "FULL_SHIELD": 2}
+VALID_ROLES = {"it_ops", "quant", "risk_officer"}
+DEV_HMAC_DEFAULT = "nanowire-local-dev-secret-v1"
+
+
+def load_aws_secret(secret_id: str, region: str | None = None) -> dict[str, Any]:
+    """Fetch JSON secret payload from AWS Secrets Manager (via boto3 or aws CLI)."""
+    try:
+        import boto3  # type: ignore
+
+        client = boto3.client("secretsmanager", region_name=region) if region else boto3.client("secretsmanager")
+        resp = client.get_secret_value(SecretId=secret_id)
+        secret_str = resp.get("SecretString") or "{}"
+        return json.loads(secret_str)
+    except ImportError:
+        cmd = ["aws", "secretsmanager", "get-secret-value", "--secret-id", secret_id, "--query", "SecretString", "--output", "text"]
+        if region:
+            cmd.extend(["--region", region])
+        out = subprocess.check_output(cmd, text=True)
+        return json.loads(out.strip() or "{}")
+
+
+def validate_production_security(cfg: dict[str, Any], *, production: bool, tls_enabled: bool) -> None:
+    """Fail-closed startup guard: refuse to boot in production with insecure defaults."""
+    if not production:
+        return
+    if not tls_enabled:
+        raise RuntimeError("SECURITY_FAIL_CLOSED: mTLS (--tls-cert, --tls-key, --tls-ca) is mandatory in production mode")
+    rbac = cfg.get("rbac") or {}
+    hmac_secret = str(rbac.get("model_hmac_secret") or "")
+    if len(hmac_secret) < 32 or hmac_secret == DEV_HMAC_DEFAULT:
+        raise RuntimeError("SECURITY_FAIL_CLOSED: model_hmac_secret must be >=32 chars and not the local dev secret")
+    tokens = rbac.get("tokens") or {}
+    dev_tokens = [k for k in tokens if str(k).startswith("tok-")]
+    if dev_tokens:
+        raise RuntimeError(f"SECURITY_FAIL_CLOSED: hardcoded dev tokens ({len(dev_tokens)}) are forbidden in production mode")
+
+
+def create_mtls_ssl_context(cert_file: str, key_file: str, ca_file: str) -> ssl.SSLContext:
+    """Create a strict TLS 1.3 (fallback TLS 1.2) mutual-TLS server SSLContext."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3 if hasattr(ssl.TLSVersion, "TLSv1_3") else ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+    ctx.load_verify_locations(cafile=ca_file)
+    return ctx
 
 
 def compute_bank_crc16(bank: list[dict[str, Any]]) -> int:
@@ -37,6 +85,13 @@ def compute_bank_crc16(bank: list[dict[str, Any]]) -> int:
 def sign_bank_hmac(bank: list[dict[str, Any]], secret: str) -> str:
     canonical = json.dumps(bank, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+
+def bank_score_bounds(trees: list[dict[str, Any]]) -> tuple[int, int]:
+    """Compute minimum and maximum reachable GBDT sum across 4 hardware trees."""
+    min_s = sum(min(int(v) for v in t["leaves"]) for t in trees)
+    max_s = sum(max(int(v) for v in t["leaves"]) for t in trees)
+    return min_s, max_s
 
 
 def verify_audit_chain(audit_path: Path) -> tuple[bool, int, int | None]:
@@ -141,10 +196,24 @@ class ControlPlaneState:
         self.audit_count += 1
         return entry
 
-    def auth(self, token: str | None) -> dict[str, str] | None:
+    def auth(self, token: str | None, peer_cert: dict[str, Any] | None = None) -> dict[str, str] | None:
+        if peer_cert:
+            cn = ""
+            ou = ""
+            for rdn in peer_cert.get("subject", ()):
+                for key, val in rdn:
+                    if key == "commonName":
+                        cn = str(val)
+                    elif key == "organizationalUnitName":
+                        ou = str(val)
+            if cn and ou in VALID_ROLES:
+                return {"user": cn, "role": ou, "auth_method": "mtls"}
         if not token:
             return None
-        return self.cfg["rbac"]["tokens"].get(token)
+        for expected_tok, ident in (self.cfg.get("rbac", {}).get("tokens") or {}).items():
+            if hmac.compare_digest(str(expected_tok), str(token)):
+                return ident
+        return None
 
     def status_snapshot(self) -> dict[str, Any]:
         hw: dict[str, Any] | None = None
@@ -311,8 +380,13 @@ def make_handler(state: ControlPlaneState):
 
             self._send_json(404, {"error": "not_found"})
 
+        def _peer_cert(self) -> dict[str, Any] | None:
+            if isinstance(self.connection, ssl.SSLSocket):
+                return self.connection.getpeercert()
+            return None
+
         def do_POST(self) -> None:
-            ident = state.auth(self.headers.get("X-Nanowire-Token"))
+            ident = state.auth(self.headers.get("X-Nanowire-Token"), peer_cert=self._peer_cert())
             if not ident:
                 self._send_json(401, {"error": "unauthorized"})
                 return
@@ -363,6 +437,28 @@ def make_handler(state: ControlPlaneState):
                         state.bank_armed[target] = False
                         state.record_audit(user, "MODEL_STAGE_REJECTED", {"crc_match": crc_in == exp_crc})
                         self._send_json(400, {"error": "integrity check failed (bad CRC16 or HMAC)", "bank_armed": state.bank_armed})
+                        return
+                    min_s, max_s = bank_score_bounds(trees)
+                    toxic_sell = int(state.risk.get("toxic_sell_thresh", -18))
+                    toxic_buy = int(state.risk.get("toxic_buy_thresh", 18))
+                    if min_s > toxic_sell or max_s < toxic_buy:
+                        target = 1 - state.active_bank
+                        state.bank_armed[target] = False
+                        state.record_audit(
+                            user,
+                            "MODEL_STAGE_REJECTED_DEAD_BANK",
+                            {"min_score": min_s, "max_score": max_s, "toxic_sell_thresh": toxic_sell, "toxic_buy_thresh": toxic_buy},
+                        )
+                        self._send_json(
+                            400,
+                            {
+                                "error": "dead model bank: reachable score range cannot cross toxic thresholds",
+                                "min_score": min_s,
+                                "max_score": max_s,
+                                "toxic_sell_thresh": toxic_sell,
+                                "toxic_buy_thresh": toxic_buy,
+                            },
+                        )
                         return
                     target = 1 - state.active_bank
                     state.banks[target] = trees
@@ -532,6 +628,12 @@ def main() -> None:
     parser.add_argument("--spec", default=str(ROOT / "spec" / "nanowire.json"))
     parser.add_argument("--audit-log", default=str(ROOT / "data" / "audit_log.jsonl"))
     parser.add_argument("--rtl-bridge", default=None, help="Optional host:port for live Verilator RTL bridge")
+    parser.add_argument("--production", action="store_true", help="Enforce fail-closed mTLS & non-dev secrets")
+    parser.add_argument("--tls-cert", default=None, help="Server TLS certificate PEM path")
+    parser.add_argument("--tls-key", default=None, help="Server TLS private key PEM path")
+    parser.add_argument("--tls-ca", default=None, help="Client CA certificate bundle PEM path (enables mTLS)")
+    parser.add_argument("--aws-secret-id", default=None, help="AWS Secrets Manager ID for model_hmac_secret & tokens")
+    parser.add_argument("--aws-region", default=None, help="AWS region for Secrets Manager")
     args = parser.parse_args()
 
     bridge = None
@@ -541,8 +643,27 @@ def main() -> None:
         bridge = RtlAxiBridge(h, int(p))
 
     state = ControlPlaneState(Path(args.config), Path(args.spec), Path(args.audit_log), rtl_bridge=bridge)
+    if args.aws_secret_id:
+        secret_data = load_aws_secret(args.aws_secret_id, region=args.aws_region)
+        state.cfg.setdefault("rbac", {}).update(secret_data)
+    env_hmac = os.environ.get("NANOWIRE_MODEL_HMAC_SECRET")
+    if env_hmac:
+        state.cfg.setdefault("rbac", {})["model_hmac_secret"] = env_hmac
+
+    is_prod = bool(args.production or os.environ.get("NANOWIRE_ENV", "").lower() == "production")
+    tls_files = (args.tls_cert, args.tls_key, args.tls_ca)
+    tls_enabled = all(bool(x) for x in tls_files)
+    if any(bool(x) for x in tls_files) and not tls_enabled:
+        raise RuntimeError("All of --tls-cert, --tls-key, and --tls-ca must be provided together")
+    validate_production_security(state.cfg, production=is_prod, tls_enabled=tls_enabled)
+
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
-    print(f"Nanowire Control Plane listening on http://{args.host}:{args.port} (mode={state.op_mode})")
+    scheme = "http"
+    if tls_enabled:
+        ctx = create_mtls_ssl_context(args.tls_cert, args.tls_key, args.tls_ca)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        scheme = "https"
+    print(f"Nanowire Control Plane listening on {scheme}://{args.host}:{args.port} (mode={state.op_mode}, mtls={tls_enabled})")
     srv.serve_forever()
 
 
