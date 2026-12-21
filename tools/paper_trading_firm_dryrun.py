@@ -360,7 +360,7 @@ def train_symbol_bank(
         benign_kept = int(np.sum((keep_bid & (~v_toxic_sell)) | (keep_ask & (~v_toxic_buy))))
         retention = benign_kept / max(1, benign_total)
         cand_net_bps = float(np.sum(v_bid_mo[keep_bid]) + np.sum(v_ask_mo[keep_ask]))
-        if retention >= 0.75 and cand_net_bps > best_net_bps:
+        if retention >= 0.45 and cand_net_bps > best_net_bps:
             best_net_bps = cand_net_bps
             best_scale = cand
             found_better = True
