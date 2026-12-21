@@ -47,6 +47,28 @@ def eval_tree(tree: dict, feats: list[int]) -> int:
     return int(tree["leaves"][idx])
 
 
+def compute_bank_crc16_v2(bank: list[dict]) -> int:
+    crc = 0
+    for t in bank:
+        x = 0
+        for v in t["thresh"]:
+            x ^= int(v) & 0xFFFF
+        for v in t["leaves"]:
+            x ^= int(v) & 0xFFFF
+        crc ^= (x & 0xFFFF)
+    return crc
+
+
+def eval_tree_d3(tree: dict, feats: list[int]) -> int:
+    tf = tree["feats"]
+    tt = tree["thresh"]
+    n0 = 1 if feats[tf[0]] <= tt[0] else 2
+    n1 = (2 * n0 + 1) if feats[tf[n0]] <= tt[n0] else (2 * n0 + 2)
+    leaf_base = (n1 - 3) * 2
+    leaf_idx = leaf_base if feats[tf[n1]] <= tt[n1] else (leaf_base + 1)
+    return int(tree["leaves"][leaf_idx])
+
+
 class NanowireGoldenModel:
     def __init__(self, spec: dict) -> None:
         self.risk = spec["risk"]
@@ -171,6 +193,140 @@ class NanowireGoldenModel:
             "cancel_bid": cancel_bid,
             "cancel_ask": cancel_ask,
             "risk_reject_mask": mask,
+            "cur_pos_out": self.cur_pos,
+            "bank_epoch": bank_epoch,
+            "rollback_ev": rollback_ev,
+        }
+
+
+class NanowireV2GoldenModel:
+    """Bit-exact v2 model: 12 features, 16 depth-3 trees, 8 independent Twin-Bank profiles."""
+
+    def __init__(self, spec: dict, num_profiles: int = 8) -> None:
+        self.risk = spec["risk"]
+        # profiles[profile_id][bank_id] -> 16 depth-3 trees
+        self.profiles = spec.get("profiles") or [copy_banks for copy_banks in [spec["banks"]] * num_profiles]
+        self.active_bank = [0] * num_profiles
+        self.prev_mid_px = 0
+        self.prev_spread = 0
+        self.prev_lead_px = 0
+        self.ofi_acc = 0
+        self.vol_acc = 0
+        self.liq_acc = 0
+        self.cur_pos = 0
+        self.rate_window = [0] * 16
+
+    def step(
+        self,
+        bid_px: int,
+        bid_qty: int,
+        ask_px: int,
+        ask_qty: int,
+        trade_signed_qty: int,
+        order_qty_in: int,
+        kill_switch: int,
+        bank_swap: int,
+        sim_fill: int = 0,
+        hw_rollback: int = 0,
+        lead_mid_px: int = 0,
+        liq_signed_qty: int = 0,
+        profile_id: int = 0,
+    ) -> dict:
+        pid = profile_id & 7
+        mid_px = clamp_s16((bid_px + ask_px) >> 1)
+        mid_mom = clamp_s16(mid_px - self.prev_mid_px)
+        mid_delta = abs(mid_px - self.prev_mid_px)
+        self.prev_mid_px = mid_px
+
+        f0 = clamp_s16(ask_px - bid_px)
+        f7 = clamp_s16(f0 - self.prev_spread)
+        self.prev_spread = f0
+
+        f1 = clamp_s16(bid_qty - ask_qty)
+        ofi_next = self.ofi_acc - (self.ofi_acc >> 2) + trade_signed_qty
+        vol_next = self.vol_acc - (self.vol_acc >> 2) + mid_delta
+        liq_next = self.liq_acc - (self.liq_acc >> 2) + liq_signed_qty
+        self.ofi_acc = ofi_next
+        self.vol_acc = vol_next
+        self.liq_acc = liq_next
+
+        f4 = 0 if lead_mid_px == 0 else clamp_s16(lead_mid_px - mid_px)
+        f10 = 0 if (lead_mid_px == 0 or self.prev_lead_px == 0) else clamp_s16(lead_mid_px - self.prev_lead_px)
+        if lead_mid_px != 0:
+            self.prev_lead_px = lead_mid_px
+
+        feats = [
+            f0,
+            f1,
+            clamp_s16(ofi_next),
+            clamp_s16(vol_next),
+            f4,
+            clamp_s16(liq_next),
+            mid_mom,
+            f7,
+            clamp_s16(bid_qty + ask_qty),
+            clamp_s16(trade_signed_qty),
+            f10,
+            clamp_s16(self.cur_pos),
+        ]
+
+        bank_epoch = 0
+        rollback_ev = 0
+        if hw_rollback:
+            self.active_bank[pid] ^= 1
+            rollback_ev = 1
+        elif bank_swap:
+            self.active_bank[pid] ^= 1
+            bank_epoch = 1
+
+        ml_score = sum(eval_tree_d3(t, feats) for t in self.profiles[pid][self.active_bank[pid]])
+
+        skew = self.cur_pos >> int(self.risk["skew_shift"])
+        q_bid_px = clamp_s16(bid_px - skew)
+        q_ask_px = clamp_s16(ask_px - skew)
+
+        toxic_sell = ml_score <= int(self.risk["toxic_sell_thresh"])
+        toxic_buy = ml_score >= int(self.risk["toxic_buy_thresh"])
+
+        bid_notional = q_bid_px * order_qty_in
+        ask_notional = q_ask_px * order_qty_in
+        max_notional = int(self.risk["max_notional"])
+        max_pos = int(self.risk["max_pos"])
+        max_collar = int(self.risk["max_collar"])
+        max_rate = int(self.risk["max_rate"])
+
+        bid_notional_ex = bid_notional > max_notional
+        ask_notional_ex = ask_notional > max_notional
+        bid_pos_ex = abs(self.cur_pos + order_qty_in) > max_pos
+        ask_pos_ex = abs(self.cur_pos - order_qty_in) > max_pos
+        bid_collar_ex = abs(q_bid_px - mid_px) > max_collar
+        ask_collar_ex = abs(q_ask_px - mid_px) > max_collar
+        rate_ex = sum(self.rate_window) >= max_rate
+
+        bid_hard_block = bool(kill_switch or bid_notional_ex or bid_pos_ex or bid_collar_ex or rate_ex)
+        ask_hard_block = bool(kill_switch or ask_notional_ex or ask_pos_ex or ask_collar_ex or rate_ex)
+
+        bid_quote_valid = 1 if ((not toxic_sell) and (not bid_hard_block)) else 0
+        ask_quote_valid = 1 if ((not toxic_buy) and (not ask_hard_block)) else 0
+        cancel_bid = 1 if (toxic_sell or kill_switch) else 0
+        cancel_ask = 1 if (toxic_buy or kill_switch) else 0
+
+        if sim_fill == 1 and bid_quote_valid:
+            self.cur_pos = clamp_s16(self.cur_pos + order_qty_in)
+        elif sim_fill == 2 and ask_quote_valid:
+            self.cur_pos = clamp_s16(self.cur_pos - order_qty_in)
+
+        any_quote = 1 if (bid_quote_valid or ask_quote_valid) else 0
+        self.rate_window = [any_quote] + self.rate_window[:-1]
+
+        return {
+            "ml_score": ml_score,
+            "bid_quote_px": q_bid_px,
+            "ask_quote_px": q_ask_px,
+            "bid_quote_valid": bid_quote_valid,
+            "ask_quote_valid": ask_quote_valid,
+            "cancel_bid": cancel_bid,
+            "cancel_ask": cancel_ask,
             "cur_pos_out": self.cur_pos,
             "bank_epoch": bank_epoch,
             "rollback_ev": rollback_ev,

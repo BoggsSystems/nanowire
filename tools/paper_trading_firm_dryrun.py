@@ -42,7 +42,11 @@ from gateway.resilience import (  # noqa: E402
     TokenBucketRateLimiter,
     TrackedOrder,
 )
-from golden.model import NanowireGoldenModel  # noqa: E402
+from golden.model import (  # noqa: E402
+    NanowireGoldenModel,
+    NanowireV2GoldenModel,
+    compute_bank_crc16_v2,
+)
 from server import (  # noqa: E402
     ControlPlaneState,
     compute_bank_crc16,
@@ -259,11 +263,18 @@ def load_eu24h_rows(csv_gz_path: Path, max_ticks: int, skip_rows: int = 0) -> tu
     return all_rows, len(all_rows)
 
 
-def train_symbol_bank(csv_gz_path: Path, train_rows: int, spec: dict[str, Any], horizon: int = 5) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Train a dedicated 4-tree depth-2 GBDT Bank 1 on the first `train_rows` ticks of `csv_gz_path`."""
+def train_symbol_bank(
+    csv_gz_path: Path, train_rows: int, spec: dict[str, Any], horizon: int = 5, *, v2: bool = False
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Train a dedicated GBDT Bank 1 (v1: 4x d2 / 6-feat, or v2: 16x d3 / 12-feat) on initial `train_rows`."""
     import lightgbm as lgb  # type: ignore
     import numpy as np  # type: ignore
-    from quant.train_gbdt import extract_hw_features, lgb_node_to_hw_tree  # noqa: E402
+    from quant.train_gbdt import (  # noqa: E402
+        extract_hw_features,
+        extract_hw_features_v2,
+        lgb_node_to_hw_tree,
+        lgb_node_to_hw_tree_d3,
+    )
 
     rows, n = load_eu24h_rows(csv_gz_path, max_ticks=train_rows, skip_rows=0)
     arr = np.array(rows, dtype=np.int64)
@@ -276,7 +287,11 @@ def train_symbol_bank(csv_gz_path: Path, train_rows: int, spec: dict[str, Any], 
     liq_sq = arr[:, 6]
     mid = (bid_px + ask_px) // 2
 
-    X = extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid, liq_sq)
+    X = (
+        extract_hw_features_v2(bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid, liq_sq)
+        if v2
+        else extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid, liq_sq)
+    )
     y = np.zeros(n, dtype=np.float32)
     y[:-horizon] = mid[horizon:] - mid[:-horizon]
 
@@ -292,10 +307,10 @@ def train_symbol_bank(csv_gz_path: Path, train_rows: int, spec: dict[str, Any], 
 
     min_samples = max(10, min(50, len(X_train) // 25))
     model = lgb.LGBMRegressor(
-        n_estimators=4,
-        max_depth=2,
-        num_leaves=4,
-        learning_rate=0.35,
+        n_estimators=(16 if v2 else 4),
+        max_depth=(3 if v2 else 2),
+        num_leaves=(8 if v2 else 4),
+        learning_rate=(0.22 if v2 else 0.35),
         min_child_samples=min_samples,
         subsample=1.0,
         random_state=42,
@@ -319,7 +334,8 @@ def train_symbol_bank(csv_gz_path: Path, train_rows: int, spec: dict[str, Any], 
     raw_min = sum(min(_raw_leaf_vals(t["tree_structure"])) for t in dump["tree_info"])
     raw_max = sum(max(_raw_leaf_vals(t["tree_structure"])) for t in dump["tree_info"])
 
-    hw_trees = [lgb_node_to_hw_tree(t["tree_structure"], scale) for t in dump["tree_info"]]
+    conv = lgb_node_to_hw_tree_d3 if v2 else lgb_node_to_hw_tree
+    hw_trees = [conv(t["tree_structure"], scale) for t in dump["tree_info"]]
     min_sum = sum(min(t["leaves"]) for t in hw_trees)
     max_sum = sum(max(t["leaves"]) for t in hw_trees)
 
@@ -330,11 +346,11 @@ def train_symbol_bank(csv_gz_path: Path, train_rows: int, spec: dict[str, Any], 
         if max_sum < toxic_buy and raw_max > 1e-9:
             needed_scales.append((toxic_buy * 1.4) / raw_max)
         scale = min(4096.0, max(needed_scales))
-        hw_trees = [lgb_node_to_hw_tree(t["tree_structure"], scale) for t in dump["tree_info"]]
+        hw_trees = [conv(t["tree_structure"], scale) for t in dump["tree_info"]]
         min_sum = sum(min(t["leaves"]) for t in hw_trees)
         max_sum = sum(max(t["leaves"]) for t in hw_trees)
 
-    crc16 = compute_bank_crc16(hw_trees)
+    crc16 = compute_bank_crc16_v2(hw_trees) if v2 else compute_bank_crc16(hw_trees)
     return hw_trees, {"crc16": f"0x{crc16:04X}", "score_range": [min_sum, max_sum], "scale": round(scale, 2)}
 
 
@@ -346,14 +362,26 @@ def evaluate_symbol(
     skip_rows: int = 0,
     custom_bank1: list[dict[str, Any]] | None = None,
     bank_meta: dict[str, Any] | None = None,
+    *,
+    v2: bool = False,
+    profile_id: int = 0,
 ) -> dict[str, Any]:
     rows, n = load_eu24h_rows(csv_gz_path, max_ticks, skip_rows=skip_rows)
     if n < 10:
         raise RuntimeError(f"Insufficient ticks in {csv_gz_path}: {n}")
 
     eval_spec = copy.deepcopy(spec)
-    if custom_bank1 is not None:
-        eval_spec["banks"][1] = custom_bank1
+    if v2:
+        # Build 8-profile container where profile_id's Bank 1 holds custom_bank1
+        eval_spec["profiles"] = [[custom_bank1 or [], custom_bank1 or []] for _ in range(8)]
+        nw = NanowireV2GoldenModel(eval_spec)
+        nw.active_bank[profile_id & 7] = 1
+    else:
+        if custom_bank1 is not None:
+            eval_spec["banks"][1] = custom_bank1
+        nw = NanowireGoldenModel(eval_spec)
+        nw.active_bank = 1
+
     qty = int(eval_spec["risk"]["quote_qty"])
     mids = [(r[0] + r[2]) // 2 for r in rows]
     spreads = sorted(r[2] - r[0] for r in rows)
@@ -362,9 +390,6 @@ def evaluate_symbol(
     price_offset = (ref_mid - 10000) if ref_mid > 20000 else 0
     eval_spec["risk"]["max_notional"] = max(int(eval_spec["risk"]["max_notional"]), 32767 * qty * 2)
     eval_spec["risk"]["max_collar"] = max(int(eval_spec["risk"]["max_collar"]), spread_p99 * 3, 200)
-
-    nw = NanowireGoldenModel(eval_spec)
-    nw.active_bank = 1
 
     naive_pos = 0
     naive_fills = 0
@@ -394,7 +419,11 @@ def evaluate_symbol(
         bpx_hw = max(-32768, min(32767, bpx - price_offset))
         apx_hw = max(-32768, min(32767, apx - price_offset))
         lm_hw = max(-32768, min(32767, lm - price_offset)) if lm != 0 else 0
-        out = nw.step(bpx_hw, bqty, apx_hw, aqty, tsq, qty, 0, 0, sim_fill, 0, lm_hw, lq)
+        out = (
+            nw.step(bpx_hw, bqty, apx_hw, aqty, tsq, qty, 0, 0, sim_fill, 0, lm_hw, lq, profile_id=profile_id)
+            if v2
+            else nw.step(bpx_hw, bqty, apx_hw, aqty, tsq, qty, 0, 0, sim_fill, 0, lm_hw, lq)
+        )
 
         if out["cancel_bid"] or out["cancel_ask"]:
             hw_cancels += 1
@@ -450,6 +479,7 @@ def main() -> None:
     parser.add_argument("--max-ticks-per-symbol", type=int, default=50000)
     parser.add_argument("--skip-rows", type=int, default=0, help="Skip initial N rows for strict out-of-sample evaluation")
     parser.add_argument("--per-symbol-train", action="store_true", help="Train a dedicated Bank 1 per symbol on its initial rows")
+    parser.add_argument("--v2", action="store_true", help="Use v2 12-feature, 16-tree depth-3, 8-profile engine")
     parser.add_argument("--spec", default=str(ROOT / "spec" / "nanowire.json"))
     parser.add_argument("--out-json", default=str(ROOT / "data" / "paper_firm_dryrun_report.json"))
     parser.add_argument("--out-md", default=str(ROOT / "data" / "paper_firm_dryrun_report.md"))
@@ -471,10 +501,22 @@ def main() -> None:
     ]
     results = []
     train_rows = args.skip_rows if args.skip_rows > 0 else 400000
-    for sym, path in pairs:
-        custom_b1, bmeta = (train_symbol_bank(path, train_rows, spec) if args.per_symbol_train else (None, None))
+    for idx, (sym, path) in enumerate(pairs):
+        custom_b1, bmeta = (
+            train_symbol_bank(path, train_rows, spec, v2=args.v2) if (args.per_symbol_train or args.v2) else (None, None)
+        )
         results.append(
-            evaluate_symbol(sym, path, spec, args.max_ticks_per_symbol, skip_rows=args.skip_rows, custom_bank1=custom_b1, bank_meta=bmeta)
+            evaluate_symbol(
+                sym,
+                path,
+                spec,
+                args.max_ticks_per_symbol,
+                skip_rows=args.skip_rows,
+                custom_bank1=custom_b1,
+                bank_meta=bmeta,
+                v2=args.v2,
+                profile_id=idx,
+            )
         )
     total_ticks = sum(r["ticks_processed"] for r in results)
     total_avoided = sum(r["toxic_sweeps_avoided"] for r in results)

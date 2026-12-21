@@ -16,6 +16,14 @@ import numpy as np
 
 
 FEAT_NAMES = ["f0_spread", "f1_imbalance", "f2_ofi", "f3_vol", "f4_lead_delta", "f5_liq_impulse"]
+FEAT_NAMES_V2 = FEAT_NAMES + [
+    "f6_mid_momentum",
+    "f7_spread_delta",
+    "f8_depth_total",
+    "f9_trade_pressure",
+    "f10_lead_accel",
+    "f11_pos_skew",
+]
 
 
 def clamp_s16(val: int) -> int:
@@ -150,6 +158,96 @@ def extract_hw_features(bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid, li
         X[i, 4] = f4
         X[i, 5] = clamp_s16(liq_next)
     return X
+
+
+def extract_hw_features_v2(bid_px, bid_qty, ask_px, ask_qty, trade_sq, lead_mid, liq_sq):
+    """Bit-exact 12-feature hardware extractor for Nanowire™ v2."""
+    n = len(bid_px)
+    X = np.zeros((n, 12), dtype=np.int32)
+    prev_mid = 0
+    prev_spread = 0
+    prev_lead = 0
+    ofi_acc = 0
+    vol_acc = 0
+    liq_acc = 0
+    for i in range(n):
+        bpx = int(bid_px[i])
+        apx = int(ask_px[i])
+        bqty = int(bid_qty[i])
+        aqty = int(ask_qty[i])
+        tsq = int(trade_sq[i])
+        lm = int(lead_mid[i])
+        lq = int(liq_sq[i])
+
+        mid_px = (bpx + apx) >> 1
+        mid_mom = clamp_s16(mid_px - prev_mid)
+        mid_delta = abs(mid_px - prev_mid)
+        prev_mid = mid_px
+
+        f0 = clamp_s16(apx - bpx)
+        f7 = clamp_s16(f0 - prev_spread)
+        prev_spread = f0
+
+        f1 = clamp_s16(bqty - aqty)
+        ofi_next = ofi_acc - (ofi_acc >> 2) + tsq
+        vol_next = vol_acc - (vol_acc >> 2) + mid_delta
+        liq_next = liq_acc - (liq_acc >> 2) + lq
+        ofi_acc = ofi_next
+        vol_acc = vol_next
+        liq_acc = liq_next
+
+        f4 = 0 if lm == 0 else clamp_s16(lm - mid_px)
+        f10 = 0 if (lm == 0 or prev_lead == 0) else clamp_s16(lm - prev_lead)
+        if lm != 0:
+            prev_lead = lm
+
+        X[i, 0] = f0
+        X[i, 1] = f1
+        X[i, 2] = clamp_s16(ofi_next)
+        X[i, 3] = clamp_s16(vol_next)
+        X[i, 4] = f4
+        X[i, 5] = clamp_s16(liq_next)
+        X[i, 6] = mid_mom
+        X[i, 7] = f7
+        X[i, 8] = clamp_s16(bqty + aqty)
+        X[i, 9] = clamp_s16(tsq)
+        X[i, 10] = f10
+        X[i, 11] = 0
+    return X
+
+
+def lgb_node_to_hw_tree_d3(tree_structure: dict, scale: float) -> dict:
+    """Convert a LightGBM depth<=3 tree dict into 7-split / 8-leaf hardware v2 tree."""
+    def q_leaf(v: float) -> int:
+        return clamp_s16(round(v * scale))
+
+    feats = [0] * 7
+    thresh = [0] * 7
+    leaves = [0] * 8
+
+    def fill(node: dict, node_idx: int, leaf_start: int, leaf_count: int) -> None:
+        if "leaf_value" in node or node_idx >= 7:
+            val = node.get("leaf_value", 0.0)
+            if "leaf_value" not in node:
+                # Collapse deeper subtrees if any by averaging children
+                def mean_leaf(n: dict) -> float:
+                    if "leaf_value" in n:
+                        return float(n["leaf_value"])
+                    return 0.5 * (mean_leaf(n["left_child"]) + mean_leaf(n["right_child"]))
+                val = mean_leaf(node)
+            qv = q_leaf(float(val))
+            for k in range(leaf_start, leaf_start + leaf_count):
+                leaves[k] = qv
+            return
+
+        feats[node_idx] = int(node["split_feature"])
+        thresh[node_idx] = clamp_s16(math.floor(float(node["threshold"])))
+        half = leaf_count // 2
+        fill(node["left_child"], 2 * node_idx + 1, leaf_start, half)
+        fill(node["right_child"], 2 * node_idx + 2, leaf_start + half, half)
+
+    fill(tree_structure, 0, 0, 8)
+    return {"feats": feats, "thresh": thresh, "leaves": leaves}
 
 
 def lgb_node_to_hw_tree(tree_structure: dict, scale: float) -> dict:

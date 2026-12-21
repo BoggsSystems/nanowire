@@ -80,9 +80,15 @@ module nanowire_appliance_top
     logic signed [15:0] cfg_toxic_buy_thresh;
 
     logic               cfg_tree_we;
+    logic               cfg_tree_is_v2;
+    logic [2:0]         cfg_profile_id;
     logic               cfg_bank_sel;
     logic [1:0]         cfg_tree_idx;
+    logic [3:0]         cfg_tree_idx_v2;
     gbdt_tree_t         cfg_tree_data;
+    gbdt_tree_v2_t      cfg_tree_v2_data;
+    logic               _unused_v1_tree_ok;
+    assign _unused_v1_tree_ok = &{1'b0, cfg_tree_idx, cfg_tree_data};
     logic               cfg_bank_commit;
     logic [15:0]        cfg_bank_crc;
     logic               cfg_bank_swap;
@@ -217,9 +223,13 @@ module nanowire_appliance_top
         .cfg_toxic_sell_thresh (cfg_toxic_sell_thresh),
         .cfg_toxic_buy_thresh  (cfg_toxic_buy_thresh),
         .cfg_tree_we           (cfg_tree_we),
+        .cfg_tree_is_v2        (cfg_tree_is_v2),
+        .cfg_profile_id        (cfg_profile_id),
         .cfg_bank_sel          (cfg_bank_sel),
         .cfg_tree_idx          (cfg_tree_idx),
+        .cfg_tree_idx_v2       (cfg_tree_idx_v2),
         .cfg_tree_data         (cfg_tree_data),
+        .cfg_tree_v2_data      (cfg_tree_v2_data),
         .cfg_bank_commit       (cfg_bank_commit),
         .cfg_bank_crc          (cfg_bank_crc),
         .cfg_bank_swap         (cfg_bank_swap),
@@ -540,9 +550,11 @@ module nanowire_appliance_top
         .cfg_toxic_sell_thresh (cfg_toxic_sell_thresh),
         .cfg_toxic_buy_thresh  (cfg_toxic_buy_thresh),
         .cfg_tree_we           (cfg_tree_we),
+        .cfg_tree_is_v2        (cfg_tree_is_v2),
+        .cfg_profile_id        (cfg_profile_id),
         .cfg_bank_sel          (cfg_bank_sel),
-        .cfg_tree_idx          (cfg_tree_idx),
-        .cfg_tree_data         (cfg_tree_data),
+        .cfg_tree_idx_v2       (cfg_tree_idx_v2),
+        .cfg_tree_v2_data      (cfg_tree_v2_data),
         .cfg_bank_commit       (cfg_bank_commit),
         .cfg_bank_crc          (cfg_bank_crc),
         .cfg_bank_swap         (cfg_bank_swap),
@@ -550,6 +562,7 @@ module nanowire_appliance_top
         .cfg_sym_we            (cfg_sym_we),
         .cfg_sym_slot          (cfg_sym_slot),
         .cfg_sym_kill          (cfg_sym_kill),
+        .cfg_sym_group_id      (cfg_sym_group_id),
         .cfg_mass_cxl_req      (cfg_mass_cxl_req),
         .cfg_mass_cxl_group    (cfg_mass_cxl_group),
         .cfg_mass_cxl_mask     (cfg_mass_cxl_mask),

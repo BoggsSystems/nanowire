@@ -30,4 +30,29 @@ package nanowire_pkg;
         logic signed [15:0] leaf3;
     } gbdt_tree_t;
 
+    typedef struct packed {
+        logic [3:0]         feat0;
+        logic [3:0]         feat1;
+        logic [3:0]         feat2;
+        logic [3:0]         feat3;
+        logic [3:0]         feat4;
+        logic [3:0]         feat5;
+        logic [3:0]         feat6;
+        logic signed [15:0] thresh0;
+        logic signed [15:0] thresh1;
+        logic signed [15:0] thresh2;
+        logic signed [15:0] thresh3;
+        logic signed [15:0] thresh4;
+        logic signed [15:0] thresh5;
+        logic signed [15:0] thresh6;
+        logic signed [15:0] leaf0;
+        logic signed [15:0] leaf1;
+        logic signed [15:0] leaf2;
+        logic signed [15:0] leaf3;
+        logic signed [15:0] leaf4;
+        logic signed [15:0] leaf5;
+        logic signed [15:0] leaf6;
+        logic signed [15:0] leaf7;
+    } gbdt_tree_v2_t;
+
 endpackage

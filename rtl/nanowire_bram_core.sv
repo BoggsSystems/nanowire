@@ -16,11 +16,13 @@ module nanowire_bram_core
     input  logic signed [15:0] cfg_toxic_sell_thresh,
     input  logic signed [15:0] cfg_toxic_buy_thresh,
 
-    // Twin-Bank ML Config & Commands
+    // Twin-Bank ML Config & Commands (v1 + v2 Multi-Profile)
     input  logic               cfg_tree_we,
+    input  logic               cfg_tree_is_v2,
+    input  logic [2:0]         cfg_profile_id,
     input  logic               cfg_bank_sel,
-    input  logic [1:0]         cfg_tree_idx,
-    input  gbdt_tree_t         cfg_tree_data,
+    input  logic [3:0]         cfg_tree_idx_v2,
+    input  gbdt_tree_v2_t      cfg_tree_v2_data,
     input  logic               cfg_bank_commit,
     input  logic [15:0]        cfg_bank_crc,
     input  logic               cfg_bank_swap,
@@ -30,6 +32,7 @@ module nanowire_bram_core
     input  logic               cfg_sym_we,
     input  logic [9:0]         cfg_sym_slot,
     input  logic               cfg_sym_kill,
+    input  logic [5:0]         cfg_sym_group_id,
     input  logic               cfg_mass_cxl_req,
     input  logic [5:0]         cfg_mass_cxl_group,
     input  logic [1:0]         cfg_mass_cxl_mask,
@@ -108,84 +111,32 @@ module nanowire_bram_core
     localparam logic [1:0] RPT_CXL_REJ = 2'd3;
 
     // -------------------------------------------------------------------------
-    // Stage 1: Shared LOB Top-of-Book + 1024-Entry prev_mid BRAM
+    // Stage 1: Shared LOB Top-of-Book + 1024-Entry prev_mid / prev_lead / profile BRAMs
     // -------------------------------------------------------------------------
-    logic signed [15:0] bram_prev_mid [MAX_SYMS];
+    logic signed [15:0] bram_prev_mid    [MAX_SYMS];
+    logic signed [15:0] bram_prev_spread [MAX_SYMS];
+    logic signed [15:0] bram_prev_lead   [MAX_SYMS];
+    logic [2:0]         bram_sym_profile [MAX_SYMS];
 
     logic               s1_valid;
     logic [9:0]         s1_sym;
+    logic [2:0]         s1_profile_id;
     logic signed [15:0] s1_bid_px, s1_bid_qty, s1_ask_px, s1_ask_qty;
-    logic signed [15:0] s1_mid_px, s1_mid_delta, s1_trade_sq, s1_order_qty;
-    logic signed [15:0] s1_lead_mid, s1_liq_signed;
+    logic signed [15:0] s1_mid_px, s1_mid_delta, s1_mid_mom, s1_trade_sq, s1_order_qty;
+    logic signed [15:0] s1_lead_mid, s1_lead_accel, s1_liq_signed;
 
-    logic signed [31:0] s1_mid_sum_w, s1_mid_diff_w;
-    logic signed [15:0] s1_mid_next_w;
-
-    always_comb begin
-        s1_mid_sum_w  = 32'(md_bid_px) + 32'(md_ask_px);
-        s1_mid_next_w = clamp_s16(s1_mid_sum_w >>> 1);
-        s1_mid_diff_w = abs_s32(32'(s1_mid_next_w) - 32'(bram_prev_mid[md_sym_id]));
-    end
-
-    always_ff @(posedge clk) begin
-        if (!rst_n) begin
-`ifndef SYNTHESIS
-            /* verilator lint_off BLKSEQ */
-            for (int i = 0; i < MAX_SYMS; i++) bram_prev_mid[i] = 16'sd0;
-            /* verilator lint_on BLKSEQ */
-`endif
-            s1_valid      <= 1'b0;
-            s1_sym        <= 10'd0;
-            s1_bid_px     <= 16'sd0; s1_bid_qty    <= 16'sd0;
-            s1_ask_px     <= 16'sd0; s1_ask_qty    <= 16'sd0;
-            s1_mid_px     <= 16'sd0; s1_mid_delta  <= 16'sd0;
-            s1_trade_sq   <= 16'sd0; s1_order_qty  <= 16'sd0;
-            s1_lead_mid   <= 16'sd0; s1_liq_signed <= 16'sd0;
-        end else begin
-            s1_valid <= md_valid;
-            if (md_valid) begin
-                bram_prev_mid[md_sym_id] <= s1_mid_next_w;
-                s1_sym        <= md_sym_id;
-                s1_bid_px     <= md_bid_px;
-                s1_bid_qty    <= md_bid_qty;
-                s1_ask_px     <= md_ask_px;
-                s1_ask_qty    <= md_ask_qty;
-                s1_mid_px     <= s1_mid_next_w;
-                s1_mid_delta  <= clamp_s16(s1_mid_diff_w);
-                s1_trade_sq   <= md_trade_sq;
-                s1_order_qty  <= md_order_qty;
-                s1_lead_mid   <= md_lead_mid;
-                s1_liq_signed <= md_liq_signed;
-            end
-        end
-    end
-
-    // -------------------------------------------------------------------------
-    // Stage 2: Shared Feature Engine + 1024-Entry EWMA BRAMs
-    // -------------------------------------------------------------------------
-    logic signed [31:0] bram_ofi_acc [MAX_SYMS];
-    logic signed [31:0] bram_vol_acc [MAX_SYMS];
-    logic signed [31:0] bram_liq_acc [MAX_SYMS];
-
-    logic               s2_valid;
-    logic [9:0]         s2_sym;
-    logic signed [15:0] s2_f0, s2_f1, s2_f2, s2_f3, s2_f4, s2_f5;
-    logic signed [15:0] s2_bid_px, s2_ask_px, s2_mid_px, s2_order_qty;
-
-    logic signed [31:0] s2_ofi_r, s2_vol_r, s2_liq_r;
-    logic signed [31:0] s2_ofi_next_w, s2_vol_next_w, s2_liq_next_w;
-    logic signed [31:0] s2_spread_w, s2_imb_w, s2_lead_delta_w;
+    logic signed [31:0] s1_mid_sum_w, s1_mid_diff_w, s1_mid_mom_w, s1_lead_accel_w;
+    logic signed [15:0] s1_mid_next_w, s1_prev_lead_r;
 
     always_comb begin
-        s2_ofi_r        = bram_ofi_acc[s1_sym];
-        s2_vol_r        = bram_vol_acc[s1_sym];
-        s2_liq_r        = bram_liq_acc[s1_sym];
-        s2_spread_w     = 32'(s1_ask_px) - 32'(s1_bid_px);
-        s2_imb_w        = 32'(s1_bid_qty) - 32'(s1_ask_qty);
-        s2_ofi_next_w   = s2_ofi_r - (s2_ofi_r >>> 2) + 32'(s1_trade_sq);
-        s2_vol_next_w   = s2_vol_r - (s2_vol_r >>> 2) + 32'(s1_mid_delta);
-        s2_liq_next_w   = s2_liq_r - (s2_liq_r >>> 2) + 32'(s1_liq_signed);
-        s2_lead_delta_w = (s1_lead_mid == 16'sd0) ? 32'sd0 : (32'(s1_lead_mid) - 32'(s1_mid_px));
+        s1_mid_sum_w    = 32'(md_bid_px) + 32'(md_ask_px);
+        s1_mid_next_w   = clamp_s16(s1_mid_sum_w >>> 1);
+        s1_mid_mom_w    = 32'(s1_mid_next_w) - 32'(bram_prev_mid[md_sym_id]);
+        s1_mid_diff_w   = abs_s32(s1_mid_mom_w);
+        s1_prev_lead_r  = bram_prev_lead[md_sym_id];
+        s1_lead_accel_w = (md_lead_mid == 16'sd0 || s1_prev_lead_r == 16'sd0)
+                          ? 32'sd0
+                          : (32'(md_lead_mid) - 32'(s1_prev_lead_r));
     end
 
     always_ff @(posedge clk) begin
@@ -193,41 +144,126 @@ module nanowire_bram_core
 `ifndef SYNTHESIS
             /* verilator lint_off BLKSEQ */
             for (int i = 0; i < MAX_SYMS; i++) begin
-                bram_ofi_acc[i] = 32'sd0;
-                bram_vol_acc[i] = 32'sd0;
-                bram_liq_acc[i] = 32'sd0;
+                bram_prev_mid[i]    = 16'sd0;
+                bram_prev_lead[i]   = 16'sd0;
+                bram_sym_profile[i] = 3'd0;
             end
             /* verilator lint_on BLKSEQ */
 `endif
-            s2_valid     <= 1'b0;
-            s2_sym       <= 10'd0;
-            s2_f0 <= 16'sd0; s2_f1 <= 16'sd0; s2_f2 <= 16'sd0;
-            s2_f3 <= 16'sd0; s2_f4 <= 16'sd0; s2_f5 <= 16'sd0;
-            s2_bid_px    <= 16'sd0; s2_ask_px    <= 16'sd0;
-            s2_mid_px    <= 16'sd0; s2_order_qty <= 16'sd0;
+            s1_valid      <= 1'b0;
+            s1_sym        <= 10'd0;
+            s1_profile_id <= 3'd0;
+            s1_bid_px     <= 16'sd0; s1_bid_qty    <= 16'sd0;
+            s1_ask_px     <= 16'sd0; s1_ask_qty    <= 16'sd0;
+            s1_mid_px     <= 16'sd0; s1_mid_delta  <= 16'sd0; s1_mid_mom <= 16'sd0;
+            s1_trade_sq   <= 16'sd0; s1_order_qty  <= 16'sd0;
+            s1_lead_mid   <= 16'sd0; s1_lead_accel <= 16'sd0; s1_liq_signed <= 16'sd0;
         end else begin
-            s2_valid <= s1_valid;
-            if (s1_valid) begin
-                bram_ofi_acc[s1_sym] <= s2_ofi_next_w;
-                bram_vol_acc[s1_sym] <= s2_vol_next_w;
-                bram_liq_acc[s1_sym] <= s2_liq_next_w;
-                s2_sym       <= s1_sym;
-                s2_f0        <= clamp_s16(s2_spread_w);
-                s2_f1        <= clamp_s16(s2_imb_w);
-                s2_f2        <= clamp_s16(s2_ofi_next_w);
-                s2_f3        <= clamp_s16(s2_vol_next_w);
-                s2_f4        <= clamp_s16(s2_lead_delta_w);
-                s2_f5        <= clamp_s16(s2_liq_next_w);
-                s2_bid_px    <= s1_bid_px;
-                s2_ask_px    <= s1_ask_px;
-                s2_mid_px    <= s1_mid_px;
-                s2_order_qty <= s1_order_qty;
+            if (cfg_sym_we) begin
+                bram_sym_profile[cfg_sym_slot] <= cfg_sym_group_id[2:0];
+            end
+            s1_valid <= md_valid;
+            if (md_valid) begin
+                bram_prev_mid[md_sym_id] <= s1_mid_next_w;
+                if (md_lead_mid != 16'sd0) bram_prev_lead[md_sym_id] <= md_lead_mid;
+                s1_sym        <= md_sym_id;
+                s1_profile_id <= bram_sym_profile[md_sym_id];
+                s1_bid_px     <= md_bid_px;
+                s1_bid_qty    <= md_bid_qty;
+                s1_ask_px     <= md_ask_px;
+                s1_ask_qty    <= md_ask_qty;
+                s1_mid_px     <= s1_mid_next_w;
+                s1_mid_delta  <= clamp_s16(s1_mid_diff_w);
+                s1_mid_mom    <= clamp_s16(s1_mid_mom_w);
+                s1_trade_sq   <= md_trade_sq;
+                s1_order_qty  <= md_order_qty;
+                s1_lead_mid   <= md_lead_mid;
+                s1_lead_accel <= clamp_s16(s1_lead_accel_w);
+                s1_liq_signed <= md_liq_signed;
             end
         end
     end
 
     // -------------------------------------------------------------------------
-    // Stage 3: Single Shared Twin-Bank GBDT Inference + 2-Cycle sym Sideband
+    // Stage 2: Shared 12-Feature Engine + 1024-Entry EWMA BRAMs
+    // -------------------------------------------------------------------------
+    logic signed [31:0] bram_ofi_acc [MAX_SYMS];
+    logic signed [31:0] bram_vol_acc [MAX_SYMS];
+    logic signed [31:0] bram_liq_acc [MAX_SYMS];
+
+    logic               s2_valid;
+    logic [9:0]         s2_sym;
+    logic [2:0]         s2_profile_id;
+    logic signed [15:0] s2_feats [12];
+    logic signed [15:0] s2_bid_px, s2_ask_px, s2_mid_px, s2_order_qty;
+
+    logic signed [31:0] s2_ofi_r, s2_vol_r, s2_liq_r;
+    logic signed [31:0] s2_ofi_next_w, s2_vol_next_w, s2_liq_next_w;
+    logic signed [31:0] s2_spread_w, s2_imb_w, s2_lead_delta_w, s2_spread_delta_w, s2_depth_tot_w;
+
+    always_comb begin
+        s2_ofi_r          = bram_ofi_acc[s1_sym];
+        s2_vol_r          = bram_vol_acc[s1_sym];
+        s2_liq_r          = bram_liq_acc[s1_sym];
+        s2_spread_w       = 32'(s1_ask_px) - 32'(s1_bid_px);
+        s2_spread_delta_w = s2_spread_w - 32'(bram_prev_spread[s1_sym]);
+        s2_imb_w          = 32'(s1_bid_qty) - 32'(s1_ask_qty);
+        s2_depth_tot_w    = 32'(s1_bid_qty) + 32'(s1_ask_qty);
+        s2_ofi_next_w     = s2_ofi_r - (s2_ofi_r >>> 2) + 32'(s1_trade_sq);
+        s2_vol_next_w     = s2_vol_r - (s2_vol_r >>> 2) + 32'(s1_mid_delta);
+        s2_liq_next_w     = s2_liq_r - (s2_liq_r >>> 2) + 32'(s1_liq_signed);
+        s2_lead_delta_w   = (s1_lead_mid == 16'sd0) ? 32'sd0 : (32'(s1_lead_mid) - 32'(s1_mid_px));
+    end
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+`ifndef SYNTHESIS
+            /* verilator lint_off BLKSEQ */
+            for (int i = 0; i < MAX_SYMS; i++) begin
+                bram_ofi_acc[i]     = 32'sd0;
+                bram_vol_acc[i]     = 32'sd0;
+                bram_liq_acc[i]     = 32'sd0;
+                bram_prev_spread[i] = 16'sd0;
+            end
+            /* verilator lint_on BLKSEQ */
+`endif
+            s2_valid      <= 1'b0;
+            s2_sym        <= 10'd0;
+            s2_profile_id <= 3'd0;
+            for (int k = 0; k < 12; k++) s2_feats[k] <= 16'sd0;
+            s2_bid_px     <= 16'sd0; s2_ask_px    <= 16'sd0;
+            s2_mid_px     <= 16'sd0; s2_order_qty <= 16'sd0;
+        end else begin
+            s2_valid <= s1_valid;
+            if (s1_valid) begin
+                bram_ofi_acc[s1_sym]     <= s2_ofi_next_w;
+                bram_vol_acc[s1_sym]     <= s2_vol_next_w;
+                bram_liq_acc[s1_sym]     <= s2_liq_next_w;
+                bram_prev_spread[s1_sym] <= clamp_s16(s2_spread_w);
+                s2_sym        <= s1_sym;
+                s2_profile_id <= s1_profile_id;
+                s2_feats[0]   <= clamp_s16(s2_spread_w);
+                s2_feats[1]   <= clamp_s16(s2_imb_w);
+                s2_feats[2]   <= clamp_s16(s2_ofi_next_w);
+                s2_feats[3]   <= clamp_s16(s2_vol_next_w);
+                s2_feats[4]   <= clamp_s16(s2_lead_delta_w);
+                s2_feats[5]   <= clamp_s16(s2_liq_next_w);
+                s2_feats[6]   <= s1_mid_mom;
+                s2_feats[7]   <= clamp_s16(s2_spread_delta_w);
+                s2_feats[8]   <= clamp_s16(s2_depth_tot_w);
+                s2_feats[9]   <= s1_trade_sq;
+                s2_feats[10]  <= s1_lead_accel;
+                s2_feats[11]  <= bram_cur_pos[s1_sym];
+                s2_bid_px     <= s1_bid_px;
+                s2_ask_px     <= s1_ask_px;
+                s2_mid_px     <= s1_mid_px;
+                s2_order_qty  <= s1_order_qty;
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Stage 3: Multi-Profile Twin-Bank v2 GBDT Inference (8x2x16xD3) + 2-Cycle sym Sideband
     // -------------------------------------------------------------------------
     logic               s3_valid;
     logic [9:0]         s3a_sym, s3_sym;
@@ -235,6 +271,9 @@ module nanowire_bram_core
     logic               s3_kill_unused;
     logic [1:0]         s3_fill_unused;
     logic               s3_bank_epoch, s3_rollback_event;
+    logic               gbdt_active_bank0_unused;
+    logic               _unused_grp_hi;
+    assign _unused_grp_hi = &{1'b0, cfg_sym_group_id[5:3]};
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -246,24 +285,22 @@ module nanowire_bram_core
         end
     end
 
-    gbdt_inference u_shared_gbdt (
+    gbdt_inference_v2 u_shared_gbdt (
         .clk               (clk),
         .rst_n             (rst_n),
         .cfg_tree_we       (cfg_tree_we),
+        .cfg_tree_is_v2    (cfg_tree_is_v2),
+        .cfg_profile_id    (cfg_profile_id),
         .cfg_bank_sel      (cfg_bank_sel),
-        .cfg_tree_idx      (cfg_tree_idx),
-        .cfg_tree_data     (cfg_tree_data),
+        .cfg_tree_idx      (cfg_tree_idx_v2),
+        .cfg_tree_data     (cfg_tree_v2_data),
         .cfg_bank_commit   (cfg_bank_commit),
         .cfg_bank_crc      (cfg_bank_crc),
         .cfg_bank_swap     (cfg_bank_swap),
         .hw_rollback_req   (hw_rollback_req),
         .s2_valid          (s2_valid),
-        .s2_f0_spread      (s2_f0),
-        .s2_f1_imbalance   (s2_f1),
-        .s2_f2_ofi         (s2_f2),
-        .s2_f3_vol         (s2_f3),
-        .s2_f4_lead_delta  (s2_f4),
-        .s2_f5_liq_impulse (s2_f5),
+        .s2_profile_id     (s2_profile_id),
+        .s2_feats          (s2_feats),
         .s2_bid_px         (s2_bid_px),
         .s2_ask_px         (s2_ask_px),
         .s2_mid_px         (s2_mid_px),
@@ -280,7 +317,8 @@ module nanowire_bram_core
         .s3_sim_fill       (s3_fill_unused),
         .s3_bank_epoch     (s3_bank_epoch),
         .s3_rollback_event (s3_rollback_event),
-        .swap_rejected     (swap_rejected)
+        .swap_rejected     (swap_rejected),
+        .active_bank0_out  (gbdt_active_bank0_unused)
     );
 
     // -------------------------------------------------------------------------

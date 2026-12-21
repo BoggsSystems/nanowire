@@ -46,9 +46,13 @@ module axi_lite_csr
 
     // Synchronized GBDT Twin-Bank Config & Commands (clk domain)
     output logic               cfg_tree_we,
+    output logic               cfg_tree_is_v2,
+    output logic [2:0]         cfg_profile_id,
     output logic               cfg_bank_sel,
     output logic [1:0]         cfg_tree_idx,
+    output logic [3:0]         cfg_tree_idx_v2,
     output gbdt_tree_t         cfg_tree_data,
+    output gbdt_tree_v2_t      cfg_tree_v2_data,
     output logic               cfg_bank_commit,
     output logic [15:0]        cfg_bank_crc,
     output logic               cfg_bank_swap,
@@ -193,6 +197,14 @@ module axi_lite_csr
     logic [9:0]  r_h_sym;
     logic [15:0] r_h_thresh_q8, r_h_max_qty;
 
+    // v2 Multi-Profile Depth-3 GBDT Config Registers
+    logic [2:0]         r_profile_id;
+    logic [3:0]         r_tree_idx_v2;
+    logic               r_tree_is_v2;
+    logic [3:0]         r_v2_feat  [7];
+    logic signed [15:0] r_v2_thresh[7];
+    logic signed [15:0] r_v2_leaf  [8];
+
     // 2-FF Readback Sync (clk -> s_axi_aclk)
     logic [7:0]  st_vec_m1, st_vec_m2;
     logic [31:0] cnt_ticks_m1, cnt_ticks_m2;
@@ -273,6 +285,16 @@ module axi_lite_csr
             r_bank_sel          <= 1'b0;
             r_bank_crc          <= 16'd0;
             r_tree_idx          <= 2'd0;
+            r_profile_id        <= 3'd0;
+            r_tree_idx_v2       <= 4'd0;
+            r_tree_is_v2        <= 1'b0;
+            for (int k = 0; k < 7; k++) begin
+                r_v2_feat[k]   <= 4'd0;
+                r_v2_thresh[k] <= 16'sd0;
+            end
+            for (int k = 0; k < 8; k++) begin
+                r_v2_leaf[k]   <= 16'sd0;
+            end
             r_root_feat         <= 3'd0;
             r_left_feat         <= 3'd0;
             r_right_feat        <= 3'd0;
@@ -372,8 +394,9 @@ module axi_lite_csr
                     end
                     10'h006: r_wdog_limit <= wr_data_w; // 0x0018 REG_WDOG_LIMIT
                     10'h008: begin // 0x0020 REG_BANK_CMD
-                        r_bank_sel <= wr_data_w[3];
-                        r_bank_crc <= wr_data_w[31:16];
+                        r_bank_sel   <= wr_data_w[3];
+                        r_profile_id <= wr_data_w[6:4];
+                        r_bank_crc   <= wr_data_w[31:16];
                         if (wr_data_w[0]) tog_bank_commit <= ~tog_bank_commit;
                         if (wr_data_w[1]) tog_bank_swap   <= ~tog_bank_swap;
                         if (wr_data_w[2]) tog_hw_rollback <= ~tog_hw_rollback;
@@ -397,9 +420,58 @@ module axi_lite_csr
                         r_leaf1 <= signed'(wr_data_w[15:0]);
                         r_leaf2 <= signed'(wr_data_w[31:16]);
                     end
-                    10'h00D: begin // 0x0034 REG_TREE_LEAF3_WE
-                        r_leaf3     <= signed'(wr_data_w[15:0]);
-                        tog_tree_we <= ~tog_tree_we;
+                    10'h00D: begin // 0x0034 REG_TREE_LEAF3_WE (Legacy depth-2 commit)
+                        r_leaf3       <= signed'(wr_data_w[15:0]);
+                        r_tree_is_v2  <= 1'b0;
+                        r_tree_idx_v2 <= {2'b00, r_tree_idx};
+                        tog_tree_we   <= ~tog_tree_we;
+                    end
+                    10'h028: begin // 0x00A0 REG_V2_TREE_SEL
+                        r_bank_sel    <= wr_data_w[0];
+                        r_tree_idx_v2 <= wr_data_w[4:1];
+                        r_profile_id  <= wr_data_w[7:5];
+                    end
+                    10'h029: begin // 0x00A4 REG_V2_FEATS
+                        r_v2_feat[0] <= wr_data_w[3:0];
+                        r_v2_feat[1] <= wr_data_w[7:4];
+                        r_v2_feat[2] <= wr_data_w[11:8];
+                        r_v2_feat[3] <= wr_data_w[15:12];
+                        r_v2_feat[4] <= wr_data_w[19:16];
+                        r_v2_feat[5] <= wr_data_w[23:20];
+                        r_v2_feat[6] <= wr_data_w[27:24];
+                    end
+                    10'h02A: begin // 0x00A8 REG_V2_THRESH01
+                        r_v2_thresh[0] <= signed'(wr_data_w[15:0]);
+                        r_v2_thresh[1] <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h02B: begin // 0x00AC REG_V2_THRESH23
+                        r_v2_thresh[2] <= signed'(wr_data_w[15:0]);
+                        r_v2_thresh[3] <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h02C: begin // 0x00B0 REG_V2_THRESH45
+                        r_v2_thresh[4] <= signed'(wr_data_w[15:0]);
+                        r_v2_thresh[5] <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h02D: begin // 0x00B4 REG_V2_THRESH6_L0
+                        r_v2_thresh[6] <= signed'(wr_data_w[15:0]);
+                        r_v2_leaf[0]   <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h02E: begin // 0x00B8 REG_V2_LEAVES12
+                        r_v2_leaf[1] <= signed'(wr_data_w[15:0]);
+                        r_v2_leaf[2] <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h02F: begin // 0x00BC REG_V2_LEAVES34
+                        r_v2_leaf[3] <= signed'(wr_data_w[15:0]);
+                        r_v2_leaf[4] <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h030: begin // 0x00C0 REG_V2_LEAVES56
+                        r_v2_leaf[5] <= signed'(wr_data_w[15:0]);
+                        r_v2_leaf[6] <= signed'(wr_data_w[31:16]);
+                    end
+                    10'h031: begin // 0x00C4 REG_V2_LEAF7_WE
+                        r_v2_leaf[7] <= signed'(wr_data_w[15:0]);
+                        r_tree_is_v2 <= 1'b1;
+                        tog_tree_we  <= ~tog_tree_we;
                     end
                     10'h010: begin // 0x0040 REG_SYM_SLOT
                         r_sym_slot       <= wr_data_w[9:0];
@@ -580,6 +652,13 @@ module axi_lite_csr
     logic [9:0]  h_sym_s1, h_sym_s2;
     logic [15:0] h_thr_s1, h_thr_s2, h_mqty_s1, h_mqty_s2;
 
+    logic [2:0]         prof_s1, prof_s2;
+    logic [3:0]         tidx_v2_s1, tidx_v2_s2;
+    logic               v2_is_s1, v2_is_s2;
+    logic [3:0]         v2_f_s1 [7], v2_f_s2 [7];
+    logic signed [15:0] v2_t_s1 [7], v2_t_s2 [7];
+    logic signed [15:0] v2_l_s1 [8], v2_l_s2 [8];
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             op_mode_s1   <= 2'd0; op_mode_s2   <= 2'd0;
@@ -598,6 +677,16 @@ module axi_lite_csr
             bank_sel_s1  <= 1'b0; bank_sel_s2 <= 1'b0;
             bank_crc_s1  <= 16'd0; bank_crc_s2 <= 16'd0;
             tree_idx_s1  <= 2'd0; tree_idx_s2 <= 2'd0;
+            prof_s1      <= 3'd0; prof_s2     <= 3'd0;
+            tidx_v2_s1   <= 4'd0; tidx_v2_s2  <= 4'd0;
+            v2_is_s1     <= 1'b0; v2_is_s2    <= 1'b0;
+            for (int k = 0; k < 7; k++) begin
+                v2_f_s1[k] <= 4'd0; v2_f_s2[k] <= 4'd0;
+                v2_t_s1[k] <= 16'sd0; v2_t_s2[k] <= 16'sd0;
+            end
+            for (int k = 0; k < 8; k++) begin
+                v2_l_s1[k] <= 16'sd0; v2_l_s2[k] <= 16'sd0;
+            end
             rf_s1 <= 3'd0; rf_s2 <= 3'd0; lf_s1 <= 3'd0; lf_s2 <= 3'd0; rtf_s1 <= 3'd0; rtf_s2 <= 3'd0;
             rt_s1 <= 16'sd0; rt_s2 <= 16'sd0; lt_s1 <= 16'sd0; lt_s2 <= 16'sd0; rtt_s1 <= 16'sd0; rtt_s2 <= 16'sd0;
             l0_s1 <= 16'sd0; l0_s2 <= 16'sd0; l1_s1 <= 16'sd0; l1_s2 <= 16'sd0;
@@ -665,6 +754,16 @@ module axi_lite_csr
             bank_sel_s1  <= r_bank_sel;     bank_sel_s2 <= bank_sel_s1;
             bank_crc_s1  <= r_bank_crc;     bank_crc_s2 <= bank_crc_s1;
             tree_idx_s1  <= r_tree_idx;     tree_idx_s2 <= tree_idx_s1;
+            prof_s1      <= r_profile_id;   prof_s2     <= prof_s1;
+            tidx_v2_s1   <= r_tree_idx_v2;  tidx_v2_s2  <= tidx_v2_s1;
+            v2_is_s1     <= r_tree_is_v2;   v2_is_s2    <= v2_is_s1;
+            for (int k = 0; k < 7; k++) begin
+                v2_f_s1[k] <= r_v2_feat[k];   v2_f_s2[k] <= v2_f_s1[k];
+                v2_t_s1[k] <= r_v2_thresh[k]; v2_t_s2[k] <= v2_t_s1[k];
+            end
+            for (int k = 0; k < 8; k++) begin
+                v2_l_s1[k] <= r_v2_leaf[k];   v2_l_s2[k] <= v2_l_s1[k];
+            end
             rf_s1        <= r_root_feat;    rf_s2       <= rf_s1;
             lf_s1        <= r_left_feat;    lf_s2       <= lf_s1;
             rtf_s1       <= r_right_feat;   rtf_s2      <= rtf_s1;
@@ -740,6 +839,9 @@ module axi_lite_csr
     assign cfg_bank_sel    = bank_sel_s2;
     assign cfg_bank_crc    = bank_crc_s2;
     assign cfg_tree_idx    = tree_idx_s2;
+    assign cfg_profile_id  = prof_s2;
+    assign cfg_tree_idx_v2 = tidx_v2_s2;
+    assign cfg_tree_is_v2  = v2_is_s2;
     assign cfg_tree_data   = '{
         root_feat:    rf_s2,
         root_thresh:  rt_s2,
@@ -751,6 +853,21 @@ module axi_lite_csr
         leaf1:        l1_s2,
         leaf2:        l2_s2,
         leaf3:        l3_s2
+    };
+    assign cfg_tree_v2_data = v2_is_s2 ? '{
+        feat0:   v2_f_s2[0], feat1:   v2_f_s2[1], feat2:   v2_f_s2[2], feat3: v2_f_s2[3],
+        feat4:   v2_f_s2[4], feat5:   v2_f_s2[5], feat6:   v2_f_s2[6],
+        thresh0: v2_t_s2[0], thresh1: v2_t_s2[1], thresh2: v2_t_s2[2], thresh3: v2_t_s2[3],
+        thresh4: v2_t_s2[4], thresh5: v2_t_s2[5], thresh6: v2_t_s2[6],
+        leaf0:   v2_l_s2[0], leaf1:   v2_l_s2[1], leaf2:   v2_l_s2[2], leaf3:   v2_l_s2[3],
+        leaf4:   v2_l_s2[4], leaf5:   v2_l_s2[5], leaf6:   v2_l_s2[6], leaf7:   v2_l_s2[7]
+    } : '{
+        feat0:   {1'b0, rf_s2}, feat1: {1'b0, lf_s2}, feat2: {1'b0, rtf_s2},
+        feat3:   4'd0, feat4: 4'd0, feat5: 4'd0, feat6: 4'd0,
+        thresh0: rt_s2, thresh1: lt_s2, thresh2: rtt_s2,
+        thresh3: 16'sd32767, thresh4: 16'sd32767, thresh5: 16'sd32767, thresh6: 16'sd32767,
+        leaf0:   l0_s2, leaf1: l0_s2, leaf2: l1_s2, leaf3: l1_s2,
+        leaf4:   l2_s2, leaf5: l2_s2, leaf6: l3_s2, leaf7: l3_s2
     };
 
     assign watchdog_kick_pulse = (wdog_kick_s2 ^ wdog_kick_s3);

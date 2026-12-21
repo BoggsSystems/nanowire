@@ -109,7 +109,7 @@ echo "=== 5. Uploading Nanowire RTL & F2 OCL Shim ==="
 ssh "${SSH_OPTS[@]}" "${SSH_USER}@${PUBLIC_IP}" "mkdir -p ~/nanowire_rtl"
 scp "${SSH_OPTS[@]}" \
     "${REPO_DIR}/rtl/nanowire_pkg.sv" \
-    "${REPO_DIR}/rtl/gbdt_inference.sv" \
+    "${REPO_DIR}/rtl/gbdt_inference_v2.sv" \
     "${REPO_DIR}/rtl/symbol_lut.sv" \
     "${REPO_DIR}/rtl/axi_lite_csr.sv" \
     "${REPO_DIR}/rtl/wire_parser.sv" \

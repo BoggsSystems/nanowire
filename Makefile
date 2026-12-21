@@ -10,7 +10,7 @@ RTL_SRCS = \
 
 APPLIANCE_SRCS = \
 	rtl/nanowire_pkg.sv \
-	rtl/gbdt_inference.sv \
+	rtl/gbdt_inference_v2.sv \
 	rtl/axi_lite_csr.sv \
 	rtl/wire_parser.sv \
 	rtl/cancel_emitter.sv \
